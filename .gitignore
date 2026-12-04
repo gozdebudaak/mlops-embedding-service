@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Data and ML outputs are reproduced by the pipeline, never committed
+data/
+artifacts/
+mlruns/
+mlflow.db
+
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/

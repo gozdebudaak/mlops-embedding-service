@@ -1,0 +1,31 @@
+# Parameters of the offline pipeline. Every value here is logged to MLflow,
+# so a model version can always be traced back to the settings that built it.
+
+data:
+  # Public H&M product catalog (CC-BY-4.0), pinned to one dataset commit.
+  source_repo: Qdrant/hm_ecommerce_products
+  source_revision: c75d224fb998b33fe2e4cd57d5e741b789be0a96
+  source_file: hm_ecommerce_products_enriched.parquet
+  # Products kept after de-duplication; a seeded sample keeps runs fast on CPU.
+  max_products: 20000
+  seed: 42
+
+embedding:
+  # Off-the-shelf model, pinned to one model commit. Not trained here.
+  model_name: sentence-transformers/all-MiniLM-L6-v2
+  model_revision: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+  batch_size: 64
+  normalize: true
+
+classifier:
+  label_column: product_type
+  # Categories with fewer products than this are not used for training.
+  min_class_count: 50
+  test_size: 0.2
+  seed: 42
+  c: 10.0
+  max_iter: 1000
+
+mlflow:
+  experiment_name: product-embeddings
+  registered_model_name: product-category-classifier
