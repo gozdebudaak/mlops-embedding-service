@@ -126,7 +126,8 @@ curl -s -X POST http://127.0.0.1:8000/embed \
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /healthz` | The process is up and able to answer |
+| `GET /healthz` | Liveness: the process is responsive. Never touches the models |
+| `GET /readyz` | Readiness: startup has finished and requests can be served; HTTP 503 otherwise |
 | `GET /info` | What this process loaded at startup: classifier version and its lineage, embedding model commit, text template version |
 | `POST /embed` | Returns the 384-dimensional vector of one product text, with the model commit and text template that produced it |
 | `POST /predict` | Suggests a product category with its probability, two alternatives and the classifier version that answered |
@@ -136,10 +137,36 @@ Measured on an Apple M3 Pro, one client sending requests one at a time:
 
 | | Value |
 | --- | --- |
-| Startup | embedding model 0.7 s (local cache), classifier 0.9 s, catalog 0.1 s |
+| Process start until ready | about 5 s: library imports, then embedding model 0.7 s (local cache), classifier 0.9 s, catalog 0.1 s, warm-up 0.1 s |
 | `/embed`, `/predict` | median 4.5 ms, p95 5.7 ms |
 | `/similar` | median 6.1 ms, p95 7.6 ms |
 | Memory of the process | 634 MB, of which 31 MB are the catalog vectors |
+
+### Health and readiness
+
+Startup runs in this order: load the embedding model, load the classifier,
+load the catalog, check that all three match, run one warm-up request through
+all of them. Only then does the process open its port, so until that moment
+both endpoints refuse the connection.
+
+| Endpoint | Question it answers | Intended Kubernetes probe |
+| --- | --- | --- |
+| `/healthz` | Is the process responsive? | Liveness: a failure restarts the container |
+| `/readyz` | Can it answer correctly now? | Startup and readiness: a failure keeps traffic away |
+
+`/healthz` does not run a model on purpose. A liveness check that depends on
+inference fails when the service is busiest and restarts pods under load.
+
+The warm-up request moves the one-time cost of the first inference into
+startup. Over three starts each, the first real request took 19 to 108 ms
+without it and 14 to 16 ms with it; the following requests take 5.5 ms.
+
+| Status | When |
+| --- | --- |
+| 200 | Answered |
+| 422 | Invalid input: empty or too long text, `limit` out of range, body is not JSON |
+| 503 | `/readyz` before startup has finished or after shutdown has begun |
+| connection refused | The process is still starting or has stopped |
 
 ### Which model version is running
 

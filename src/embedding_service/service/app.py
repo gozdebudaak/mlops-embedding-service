@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from embedding_service.config import load_params
 from embedding_service.embedder import Embedder
@@ -52,6 +53,17 @@ def embed_product(request: Request, product: ProductText) -> np.ndarray:
     """Build the model input like the batch job does and return its vector."""
     embedder: Embedder = request.app.state.embedder
     return embedder.encode([build_text(product.name, product.description)])[0]
+
+
+def warm_up(embedder: Embedder, classifier: LoadedClassifier, catalog: Catalog) -> None:
+    """Do the work of one request, so that the first real request is not the slow one.
+
+    It is also a self-test: if the loaded parts cannot work together, this
+    raises and the process stops before it takes traffic.
+    """
+    vector = embedder.encode([build_text("warm-up", "warm-up")])[0]
+    classifier.top_categories(vector, TOP_CATEGORIES)
+    catalog.search(vector, limit=1)
 
 
 def create_app(
@@ -93,20 +105,38 @@ def create_app(
             catalog.vectors.nbytes / 1e6,
         )
 
+        started = time.perf_counter()
+        warm_up(embedder, classifier, catalog)
+        logger.info("Warm-up request done in %.2fs", time.perf_counter() - started)
+
         app.state.embedder = embedder
         app.state.classifier = classifier
         app.state.catalog = catalog
         app.state.started_at = datetime.now(UTC)
+        app.state.ready = True
         yield
         # Runs once, after the last request, when the process is asked to stop.
+        app.state.ready = False
         logger.info("Shutting down")
 
     app = FastAPI(title="Product embedding service", lifespan=lifespan)
+    app.state.ready = False
 
+    # Liveness: "is the process responsive?" It must not touch the models: a
+    # slow model under load would fail this check and get the pod restarted.
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
         """The process is up and able to answer."""
         return {"status": "ok"}
+
+    # Readiness: "can this process answer correctly now?" True only after
+    # everything is loaded, checked and warmed up.
+    @app.get("/readyz")
+    def readyz(request: Request) -> JSONResponse:
+        """Startup has finished and requests can be served."""
+        if request.app.state.ready:
+            return JSONResponse({"status": "ready"})
+        return JSONResponse({"status": "not ready"}, status_code=503)
 
     @app.get("/info")
     def info(request: Request) -> InfoResponse:

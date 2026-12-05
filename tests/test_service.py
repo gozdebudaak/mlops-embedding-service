@@ -128,6 +128,7 @@ def client(
     )
     # The "with" block runs the startup and shutdown phases around the test.
     with TestClient(app) as test_client:
+        embedder_loader.loaded.seen.clear()  # forget the warm-up text
         yield test_client
 
 
@@ -135,6 +136,44 @@ def test_healthz(client: TestClient):
     response = client.get("/healthz")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_ready_after_startup(client: TestClient):
+    response = client.get("/readyz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+
+
+def test_not_ready_before_startup_and_after_shutdown(
+    embedder_loader: CountingLoader,
+    classifier_loader: CountingLoader,
+    catalog_loader: CountingLoader,
+):
+    app = create_app(
+        embedder_loader=embedder_loader,
+        classifier_loader=classifier_loader,
+        catalog_loader=catalog_loader,
+    )
+    # Without the "with" block the startup phase has not run.
+    assert TestClient(app).get("/readyz").status_code == 503
+    assert TestClient(app).get("/healthz").status_code == 200
+    with TestClient(app) as started:
+        assert started.get("/readyz").status_code == 200
+    assert TestClient(app).get("/readyz").status_code == 503
+
+
+def test_startup_runs_one_warm_up_request(
+    embedder_loader: CountingLoader,
+    classifier_loader: CountingLoader,
+    catalog_loader: CountingLoader,
+):
+    app = create_app(
+        embedder_loader=embedder_loader,
+        classifier_loader=classifier_loader,
+        catalog_loader=catalog_loader,
+    )
+    with TestClient(app):
+        assert embedder_loader.loaded.seen == [build_text("warm-up", "warm-up")]
 
 
 def test_embed_returns_vector_and_what_built_it(client: TestClient):
