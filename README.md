@@ -128,7 +128,7 @@ curl -s -X POST http://127.0.0.1:8000/embed \
 | --- | --- |
 | `GET /healthz` | Liveness: the process is responsive. Never touches the models |
 | `GET /readyz` | Readiness: startup has finished and requests can be served; HTTP 503 otherwise |
-| `GET /info` | What this process loaded at startup: classifier version and its lineage, embedding model commit, text template version |
+| `GET /info` | What this process loaded at startup: classifier version and its lineage, catalog, embedding model commit, text template version, CPU settings |
 | `POST /embed` | Returns the 384-dimensional vector of one product text, with the model commit and text template that produced it |
 | `POST /predict` | Suggests a product category with its probability, two alternatives and the classifier version that answered |
 | `POST /similar` | Returns the catalog products most similar to one product text (`limit` 1 to 50, default 5) with their cosine similarity |
@@ -167,6 +167,42 @@ without it and 14 to 16 ms with it; the following requests take 5.5 ms.
 | 422 | Invalid input: empty or too long text, `limit` out of range, body is not JSON |
 | 503 | `/readyz` before startup has finished or after shutdown has begun |
 | connection refused | The process is still starting or has stopped |
+
+### Concurrency and capacity
+
+Inference is CPU work, so one process has a throughput ceiling. Past it,
+requests wait in a queue and latency grows with the number of waiting clients.
+Measured on an Apple M3 Pro (12 cores) with `/similar`, load generator on the
+same machine:
+
+| Requests in the models at once (one process) | Throughput | CPU used | CPU per request |
+| --- | --- | --- | --- |
+| 1 | 176 req/s | 1.0 cores | 5.7 ms |
+| 2 | 200 req/s | 1.7 cores | 8.4 ms |
+| 4 | 239 req/s | 2.4 cores | 10.2 ms |
+| 40 (framework default) | 224 req/s | 3.0 cores | 13.3 ms |
+
+The first core gives 176 req/s; two more cores add about 50. More threads per
+model call did not help either (same throughput with 1, 2 or 6). Capacity
+comes from more processes, each with its own copy of the models:
+
+| Worker processes | Throughput (16 clients) | Memory |
+| --- | --- | --- |
+| 1 | 220 req/s | 710 MB |
+| 2 | 349 req/s | 1.4 GB |
+| 4 | 499 req/s | 2.4 GB |
+
+So the service runs one model call at a time on one thread per process, and
+scales by adding pods. Both values can be changed without a rebuild:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `INFERENCE_THREADS` | 1 | CPU threads one model call may use |
+| `INFERENCE_CONCURRENCY` | 1 | Requests that may run in the models at the same time; the others wait |
+
+`/healthz`, `/readyz` and `/info` do not wait in that queue. With 64 clients
+keeping the service busy, `/healthz` answered in 1 ms; when it shared the
+queue it took 330 ms.
 
 ### Which model version is running
 

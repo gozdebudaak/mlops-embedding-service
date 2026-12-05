@@ -8,9 +8,21 @@ exactly one place that loads the model and one place that calls it.
 from __future__ import annotations
 
 import numpy as np
+import torch
 from sentence_transformers import SentenceTransformer
 
 from embedding_service.config import EmbeddingParams
+
+
+def set_inference_threads(count: int | None) -> int:
+    """Set how many CPU threads one model call may use; return the value in effect.
+
+    By default torch picks a thread count from the cores of the machine. In
+    a container that is the whole node, not the CPU limit of the container.
+    """
+    if count is not None:
+        torch.set_num_threads(count)
+    return torch.get_num_threads()
 
 
 class Embedder:

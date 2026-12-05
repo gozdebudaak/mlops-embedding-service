@@ -10,17 +10,19 @@ Run with: uv run uvicorn embedding_service.service.app:app --port 8000
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
+import anyio.to_thread
 import numpy as np
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from embedding_service.config import load_params
-from embedding_service.embedder import Embedder
+from embedding_service.embedder import Embedder, set_inference_threads
 from embedding_service.service.catalog import Catalog, check_catalog, load_catalog
 from embedding_service.service.registry import LoadedClassifier, check_classifier, load_classifier
 from embedding_service.service.schemas import (
@@ -42,6 +44,22 @@ logger = logging.getLogger("embedding_service.service")
 
 # Categories returned by /predict: the best one plus two alternatives.
 TOP_CATEGORIES = 3
+
+# Two settings decide how one process uses the CPU. Both default to 1,
+# because that is where a CPU core gave the most requests when measured:
+# one process, one request in the model at a time, one thread for that call.
+# Capacity then comes from more processes (pods), not from more threads.
+#
+# INFERENCE_THREADS: CPU threads one model call may use.
+# INFERENCE_CONCURRENCY: requests that may run in the models at the same time;
+# the others wait in a queue inside the process.
+INFERENCE_THREADS_ENV = "INFERENCE_THREADS"
+INFERENCE_CONCURRENCY_ENV = "INFERENCE_CONCURRENCY"
+
+
+def setting(name: str, default: int = 1) -> int:
+    """An integer setting from the environment."""
+    return int(os.environ.get(name, default))
 
 
 def load_embedder() -> Embedder:
@@ -76,6 +94,17 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Runs once, before the first request is accepted.
+        threads = set_inference_threads(setting(INFERENCE_THREADS_ENV))
+        # Plain "def" endpoints run in a thread pool; its size is the number
+        # of requests that can be inside the models at once.
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        limiter.total_tokens = setting(INFERENCE_CONCURRENCY_ENV)
+        logger.info(
+            "Model calls at the same time: %d, threads per call: %d",
+            limiter.total_tokens,
+            threads,
+        )
+
         started = time.perf_counter()
         embedder = embedder_loader()
         logger.info("Embedding model loaded in %.1fs", time.perf_counter() - started)
@@ -112,6 +141,8 @@ def create_app(
         app.state.embedder = embedder
         app.state.classifier = classifier
         app.state.catalog = catalog
+        app.state.inference_threads = threads
+        app.state.inference_concurrency = int(limiter.total_tokens)
         app.state.started_at = datetime.now(UTC)
         app.state.ready = True
         yield
@@ -122,24 +153,28 @@ def create_app(
     app = FastAPI(title="Product embedding service", lifespan=lifespan)
     app.state.ready = False
 
+    # The three endpoints below are "async def": they run on the event loop
+    # and never wait in the queue of the model endpoints, so they stay fast
+    # while the service is busy.
+
     # Liveness: "is the process responsive?" It must not touch the models: a
     # slow model under load would fail this check and get the pod restarted.
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
+    async def healthz() -> dict[str, str]:
         """The process is up and able to answer."""
         return {"status": "ok"}
 
     # Readiness: "can this process answer correctly now?" True only after
     # everything is loaded, checked and warmed up.
     @app.get("/readyz")
-    def readyz(request: Request) -> JSONResponse:
+    async def readyz(request: Request) -> JSONResponse:
         """Startup has finished and requests can be served."""
         if request.app.state.ready:
             return JSONResponse({"status": "ready"})
         return JSONResponse({"status": "not ready"}, status_code=503)
 
     @app.get("/info")
-    def info(request: Request) -> InfoResponse:
+    async def info(request: Request) -> InfoResponse:
         """What this process loaded at startup."""
         embedder: Embedder = request.app.state.embedder
         classifier: LoadedClassifier = request.app.state.classifier
@@ -157,11 +192,14 @@ def create_app(
                 name=embedder.params.model_name, revision=embedder.params.model_revision
             ),
             text_template_version=TEXT_TEMPLATE_VERSION,
+            inference_threads=request.app.state.inference_threads,
+            inference_concurrency=request.app.state.inference_concurrency,
             started_at=request.app.state.started_at,
         )
 
-    # Plain "def", not "async def": the model call is CPU work, and FastAPI
-    # runs plain functions in a worker thread so the event loop stays free.
+    # The model endpoints are plain "def": the model call is CPU work, and
+    # FastAPI runs plain functions in the thread pool, so the event loop
+    # stays free to answer the health endpoints.
     @app.post("/embed")
     def embed(product: ProductText, request: Request) -> EmbedResponse:
         """Return the vector of one product text."""

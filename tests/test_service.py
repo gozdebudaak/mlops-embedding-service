@@ -233,7 +233,26 @@ def test_info_reports_what_was_loaded(client: TestClient):
     assert body["catalog"] == {"run_id": "run-1", "products": 4}
     assert body["embedding_model"] == {"name": "fake-model", "revision": "abc123"}
     assert body["text_template_version"] == TEXT_TEMPLATE_VERSION
+    assert (body["inference_threads"], body["inference_concurrency"]) == (1, 1)
     assert body["started_at"]
+
+
+def test_cpu_settings_come_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    embedder_loader: CountingLoader,
+    classifier_loader: CountingLoader,
+    catalog_loader: CountingLoader,
+):
+    monkeypatch.setenv("INFERENCE_THREADS", "2")
+    monkeypatch.setenv("INFERENCE_CONCURRENCY", "3")
+    app = create_app(
+        embedder_loader=embedder_loader,
+        classifier_loader=classifier_loader,
+        catalog_loader=catalog_loader,
+    )
+    with TestClient(app) as started:
+        body = started.get("/info").json()
+    assert (body["inference_threads"], body["inference_concurrency"]) == (2, 3)
 
 
 def test_similar_returns_products_best_first(client: TestClient):
