@@ -19,6 +19,10 @@ def set_inference_threads(count: int | None) -> int:
 
     By default torch picks a thread count from the cores of the machine. In
     a container that is the whole node, not the CPU limit of the container.
+
+    This covers torch only. numpy, scipy and scikit-learn have thread pools of
+    their own; the service limits those before they are loaded (see
+    embedding_service/service/__init__.py).
     """
     if count is not None:
         torch.set_num_threads(count)

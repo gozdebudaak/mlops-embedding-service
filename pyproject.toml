@@ -6,26 +6,56 @@ readme = "README.md"
 # ML libraries tend to support the newest Python release late, so the
 # interpreter is pinned to one minor version (see .python-version).
 requires-python = ">=3.12,<3.13"
+# What the inference service needs at run time, and nothing else: the
+# container image installs exactly this list. "mlflow-skinny" is the MLflow
+# client (registry lookups, artifact downloads) without the tracking server,
+# the UI and the database layer.
 dependencies = [
     "fastapi>=0.165.1",
-    "huggingface-hub>=2.6.0",
-    "mlflow>=3.18.0",
+    "mlflow-skinny>=3.18.0",
     "numpy>=2.5.5",
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
     "pyyaml>=6.0.4",
     "scikit-learn>=1.9.1",
     "sentence-transformers>=6.3.0",
+    # The file format MLflow saved the classifier in; needed to load it.
+    "skops>=0.16.0",
+    # Listed only so that the CPU-only build can be chosen for it below;
+    # the code uses torch through sentence-transformers.
+    "torch>=2.15.0",
     "uvicorn>=0.55.0",
 ]
 
-# Tools needed to develop and check the code, not to run it.
 [dependency-groups]
+# The offline pipeline and the local MLflow UI: dataset download and the full
+# MLflow package (tracking server, UI, SQLite store).
+pipeline = [
+    "huggingface-hub>=2.6.0",
+    "mlflow>=3.18.0",
+]
+# Tools needed to develop and check the code, not to run it.
 dev = [
     "httpx>=0.29.0",
     "pytest",
     "ruff",
 ]
+
+[tool.uv]
+# A plain "uv sync" installs everything, so local work does not change.
+# The image is built with "uv sync --no-default-groups".
+default-groups = ["dev", "pipeline"]
+
+# On Linux the torch wheel on PyPI is built for NVIDIA GPUs and brings about
+# 2.5 GB of CUDA libraries with it. The service runs on CPU, so Linux takes
+# the CPU-only build from the PyTorch index. macOS keeps the PyPI wheel.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [build-system]
 requires = ["hatchling"]

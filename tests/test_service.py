@@ -1,9 +1,12 @@
+import os
+
 import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
 from embedding_service.config import EmbeddingParams
+from embedding_service.service import limit_library_threads
 from embedding_service.service.app import create_app
 from embedding_service.service.catalog import Catalog
 from embedding_service.service.registry import LoadedClassifier
@@ -235,6 +238,26 @@ def test_info_reports_what_was_loaded(client: TestClient):
     assert body["text_template_version"] == TEXT_TEMPLATE_VERSION
     assert (body["inference_threads"], body["inference_concurrency"]) == (1, 1)
     assert body["started_at"]
+
+
+def test_thread_limit_is_passed_on_to_the_numeric_libraries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.setenv("INFERENCE_THREADS", "2")
+
+    limit_library_threads()
+
+    assert os.environ["OMP_NUM_THREADS"] == "2"
+
+
+def test_an_explicit_openmp_setting_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.setenv("INFERENCE_THREADS", "2")
+
+    limit_library_threads()
+
+    assert os.environ["OMP_NUM_THREADS"] == "4"
 
 
 def test_cpu_settings_come_from_the_environment(

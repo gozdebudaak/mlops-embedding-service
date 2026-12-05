@@ -30,7 +30,7 @@ product catalog -> batch embedding job -+
 ## Roadmap
 
 - [x] 1. Batch embedding job, classifier training, MLflow tracking and model registry
-- [ ] 2. FastAPI inference service (`/embed`, `/similar`, `/predict`), tests, non-root Docker image
+- [x] 2. FastAPI inference service (`/embed`, `/similar`, `/predict`), tests, non-root Docker image
 - [ ] 3. Helm chart, HPA, Prometheus metrics, Grafana dashboard, alert rules, load test, model rollout and rollback
 - [ ] 4. AWS: EKS, ECR, S3 for model artifacts, IRSA
 - [ ] 5. Optional: the same embedding job on Databricks
@@ -43,9 +43,10 @@ product catalog -> batch embedding job -+
 | Python | Runtime (managed by uv) | 3.12 |
 | Git | Version control | 2.54 |
 | make | Short names for the commands below | any |
+| Docker | Building and running the container image | 29.8 |
 
-Later stages also need Docker, a local Kubernetes cluster, kubectl, Helm,
-Terraform and the AWS CLI; they are listed here when they are first used.
+Later stages also need a local Kubernetes cluster, kubectl, Helm, Terraform
+and the AWS CLI; they are listed here when they are first used.
 
 ## Setup
 
@@ -197,7 +198,7 @@ scales by adding pods. Both values can be changed without a rebuild:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `INFERENCE_THREADS` | 1 | CPU threads one model call may use |
+| `INFERENCE_THREADS` | 1 | CPU threads one request may use, in torch, numpy and scikit-learn (see [Running the container](#running-the-container)) |
 | `INFERENCE_CONCURRENCY` | 1 | Requests that may run in the models at the same time; the others wait |
 
 `/healthz`, `/readyz` and `/info` do not wait in that queue. With 64 clients
@@ -258,10 +259,177 @@ A mismatch does not raise an error by itself: the service keeps answering
 HTTP 200. With only the separator of the text template changed, 15% of the
 top-5 similar products and 3% of the predicted categories were different.
 
+### Runtime dependencies
+
+The container image installs only what the service needs to answer requests.
+`pyproject.toml` separates three lists:
+
+| List | Contents | Installed by |
+| --- | --- | --- |
+| `dependencies` | What the service imports at run time | `uv sync --no-default-groups` (the image) |
+| `pipeline` group | Dataset download, full MLflow (tracking server, UI, SQLite store) | `uv sync` |
+| `dev` group | pytest, ruff, httpx | `uv sync` |
+
+A plain `uv sync` still installs all three, so local work is unchanged.
+
+On Linux the `torch` wheel on PyPI is built for NVIDIA GPUs and depends on the
+CUDA libraries. The service runs on CPU, so on Linux `torch` comes from the
+CPU-only PyTorch index (`[tool.uv.sources]`). Download size of the wheels a
+Linux x86_64 install needs, from `uv.lock`:
+
+| Install | Packages | Wheels |
+| --- | --- | --- |
+| Before: one list, `torch` from PyPI | 134 | 3226 MB |
+| CPU-only `torch`, service and pipeline | 115 | 446 MB |
+| CPU-only `torch`, service only (the image) | 84 | 397 MB |
+
+These are download sizes, not the size of the image (see
+[Container image](#container-image)). The service-only list also leaves out packages the service
+never calls, among them Flask, gunicorn, SQLAlchemy, matplotlib and the Docker
+client.
+
+Two things to know when changing these lists:
+
+- `[tool.uv.sources]` applies only to direct dependencies. `torch` is used
+  through `sentence-transformers`, but it is listed in `dependencies` so that
+  the CPU-only source applies to it.
+- MLflow saved the classifier in the `skops` format. The full `mlflow` package
+  installs `skops`; `mlflow-skinny` does not, so it is listed explicitly.
+  Without it the service fails at startup with `No module named 'skops'`.
+
+The service-only install was checked by starting the service from it against
+an MLflow server (`MLFLOW_TRACKING_URI=http://127.0.0.1:5001`) and running
+`make parity`. It has no SQLite driver for MLflow, so it cannot read
+`mlflow.db` directly.
+
+## Container image
+
+```bash
+make image    # docker build -t embedding-service:dev .
+```
+
+The image holds Python, the run-time dependencies, the embedding model and the
+service code. It is built in two stages: the build stage has `uv` and does the
+downloads, the runtime stage receives only the results.
+
+The runtime stage has one layer per thing that changes at its own pace:
+
+| Layer | Changes when | Size |
+| --- | --- | --- |
+| Base image (`python:3.12.16-slim-trixie`) | The base image is updated | 160 MB |
+| Dependencies (`/app/.venv`) | `uv.lock` changes | 1.72 GB |
+| Embedding model (`/opt/huggingface`) | `params.yaml` changes | 92 MB |
+| Service code (`/app/embedding_service`) | Most commits | 90 kB |
+
+Measured on the laptop, image built for `linux/arm64`:
+
+| | |
+| --- | --- |
+| Image size, unpacked | 1.97 GB |
+| Image size, compressed (`docker save`, close to what a node pulls) | 591 MB |
+| Full build | 109 s the first time, 66 s with the downloads cached |
+| Rebuild after a code change | 16 s, 9 of 10 layers unchanged |
+| Import the service and load the model, no network | 3.8 to 6.0 s |
+
+`docker image ls` reports 2.56 GB for this image: Docker Desktop counts the
+compressed and the unpacked copy together.
+
+Decisions in the `Dockerfile`, each one checked on the built image:
+
+- **The embedding model is in the image.** It is downloaded at build time, and
+  the container runs with `HF_HUB_OFFLINE=1`. Checked by loading the model and
+  encoding a text in a container started with `--network none`. The build
+  itself runs the same load as a self-test and fails if it does not work.
+- **The classifier and the catalog are not in the image.** They change with
+  every pipeline run and are loaded from the model registry at startup.
+- **The container does not run as root.** It runs as user 10001, which cannot
+  write to `/app` or to the model folder; only `/tmp` is writable. The image
+  has no `uv`, compiler or `curl`.
+- **The dependencies are a layer of their own.** The project is not installed
+  into the environment; the code is copied next to it. In a first version the
+  code was installed into the environment, and every code change produced a
+  new 1.45 GB layer (51 s to rebuild, and the whole layer to push and pull).
+- **Bytecode is compiled at build time.** The user of the container cannot
+  write `.pyc` files, so without this every start compiles every module again:
+  about 9 s instead of about 4 s to import the service and load the model.
+
+The image above is built for the CPU architecture of the machine that builds
+it (`arm64` on an Apple Silicon laptop). A cluster with `x86_64` nodes needs
+`docker build --platform linux/amd64`.
+
+### Running the container
+
+```bash
+make mlflow-ui    # terminal 1: the MLflow server, which is the model registry
+make run-image    # terminal 2: the service in a container, 1 CPU and 1 GB
+make parity       # terminal 3: compare its vectors with the batch job's
+```
+
+The container needs two things from outside:
+
+| Need | How it gets it locally | In a cluster (later stages) |
+| --- | --- | --- |
+| The address of the registry | `MLFLOW_TRACKING_URI=http://host.docker.internal:5001` | The address of the MLflow service |
+| The artifacts the registry points to | `mlruns/` mounted read-only at the same path as on the laptop | Object storage (S3) |
+
+Both were found by starting the container and reading the error:
+
+1. The MLflow server answered `403 Invalid Host header`. It only accepts
+   requests addressed to names it knows; `make mlflow-ui` now allows
+   `host.docker.internal`.
+2. Then the registry answered, but loading the classifier failed with
+   `No such artifact`. The registry stores where an artifact is, and for a
+   local run that is a path on the laptop, which does not exist in the
+   container.
+
+Measured with `--cpus 1 --memory 1g` on the laptop (`/similar`):
+
+| | |
+| --- | --- |
+| Container start to ready | 5.6 s |
+| Memory | 525 to 534 MiB |
+| 1 client | 86 req/s, p50 11 ms |
+| 16 clients | 102 req/s, p50 150 ms |
+| 64 clients | 101 req/s, p50 615 ms, no failed requests |
+| `/healthz` with 64 clients | 2 to 3 ms |
+| `make parity` | pass, minimum cosine 1.000000 |
+| `docker stop` | 1.4 s, exit code 0 |
+
+The parity check matters here: the batch job ran with the macOS build of
+torch and the container runs the Linux CPU-only build.
+
+**Thread pools and the CPU limit.** The first container with a limit of 1 CPU
+answered 7 requests per second instead of about 90. torch, numpy, scipy and
+scikit-learn bring five thread pools between them (OpenMP and OpenBLAS), and
+each pool had 12 threads, one per core of the machine: the libraries see the
+cores of the node, not the CPU limit of the container. 57 threads shared one
+CPU, and the kernel paused the container in 97% of its scheduling periods.
+
+| Container with `--cpus 1` | Threads | Throughput (1 client) | Periods throttled |
+| --- | --- | --- | --- |
+| `INFERENCE_THREADS` limits torch only | 57 | 7 req/s | 97% |
+| All pools limited | 7 | 86 req/s | 6 to 11% |
+
+`INFERENCE_THREADS` is therefore passed on as `OMP_NUM_THREADS`, which all of
+these libraries read, before any of them is imported
+(`service/__init__.py`). It has to be done at that moment: once a library is
+loaded, its OpenMP limit can only be changed for the calling thread, and
+requests run in other threads. Setting it from inside the running service
+reached only 57 req/s.
+
+A container on this laptop is slower than the same code run directly (86
+against 160 to 200 req/s for one client). The cause was not investigated; the
+capacity of a pod is measured on the cluster in stage 3.
+
+With `--read-only` the container fails at startup, because loading the catalog
+needs a temporary folder; with `--read-only --tmpfs /tmp` it works.
+
 ## Project layout
 
 ```
 params.yaml                    All pipeline parameters
+Dockerfile                     Container image of the inference service
+.dockerignore                  What may be sent to the Docker build
 src/embedding_service/
   config.py                    Typed access to params.yaml, local paths
   text.py                      Text preprocessing shared by batch job and service
@@ -275,6 +443,7 @@ src/embedding_service/
     train_classifier.py        Step 3
     promote.py                 Step 4
   service/
+    __init__.py                Limits library thread pools before they are loaded
     app.py                     FastAPI application: startup, endpoints
     catalog.py                 Catalog vectors in memory, similarity search
     registry.py                Loads the released classifier, checks it matches the service

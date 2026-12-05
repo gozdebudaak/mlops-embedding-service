@@ -88,7 +88,7 @@ class InfoResponse(BaseModel):
     catalog: CatalogInfo
     embedding_model: EmbeddingModelInfo
     text_template_version: str
-    # CPU threads one model call may use.
+    # CPU threads one request may use, in every numeric library.
     inference_threads: int
     # Requests that may run in the models at the same time.
     inference_concurrency: int

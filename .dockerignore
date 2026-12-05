@@ -1,0 +1,12 @@
+# The build context is everything "docker build" sends to the Docker daemon.
+# Ignore all of it, then allow only what the Dockerfile copies. A new file in
+# the repository (a database, a .env, model runs) can then never end up in an
+# image by accident.
+*
+
+!pyproject.toml
+!uv.lock
+!params.yaml
+!src/
+
+**/__pycache__/

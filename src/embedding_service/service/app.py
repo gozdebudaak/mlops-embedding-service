@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 from embedding_service.config import load_params
 from embedding_service.embedder import Embedder, set_inference_threads
+from embedding_service.service import INFERENCE_THREADS_ENV
 from embedding_service.service.catalog import Catalog, check_catalog, load_catalog
 from embedding_service.service.registry import LoadedClassifier, check_classifier, load_classifier
 from embedding_service.service.schemas import (
@@ -50,10 +51,10 @@ TOP_CATEGORIES = 3
 # one process, one request in the model at a time, one thread for that call.
 # Capacity then comes from more processes (pods), not from more threads.
 #
-# INFERENCE_THREADS: CPU threads one model call may use.
+# INFERENCE_THREADS: CPU threads one request may use, in every numeric
+# library (torch, numpy, scikit-learn).
 # INFERENCE_CONCURRENCY: requests that may run in the models at the same time;
 # the others wait in a queue inside the process.
-INFERENCE_THREADS_ENV = "INFERENCE_THREADS"
 INFERENCE_CONCURRENCY_ENV = "INFERENCE_CONCURRENCY"
 
 
