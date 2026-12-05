@@ -107,6 +107,31 @@ make promote                                                      # champion -> 
 uv run python -m embedding_service.pipeline.promote --version 1   # roll back to version 1
 ```
 
+## Inference service
+
+Work in progress (stage 2). The service loads the embedding model once at
+startup and then answers requests from memory.
+
+```bash
+make serve   # http://127.0.0.1:8000, interactive API docs on /docs
+```
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/embed \
+  -H 'Content-Type: application/json' \
+  -d '{"name": "Strap top", "description": "Jersey top with narrow straps."}'
+```
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /healthz` | The process is up and able to answer |
+| `POST /embed` | Returns the 384-dimensional vector of one product text, with the model commit and text template that produced it |
+
+The service builds the model input with the same code as the batch job
+(`text.py`, `embedder.py`), so a product gets the same vector on both sides.
+Measured on an Apple M3 Pro: model load 0.7 s from the local cache, about
+5 ms per `/embed` request after the first one.
+
 ## Project layout
 
 ```
@@ -114,6 +139,7 @@ params.yaml                    All pipeline parameters
 src/embedding_service/
   config.py                    Typed access to params.yaml, local paths
   text.py                      Text preprocessing shared by batch job and service
+  embedder.py                  Loads and calls the embedding model (batch job and service)
   lineage.py                   Hashes, git state, library versions
   tracking.py                  MLflow connection settings
   pipeline/
@@ -121,6 +147,9 @@ src/embedding_service/
     embed_catalog.py           Step 2
     train_classifier.py        Step 3
     promote.py                 Step 4
+  service/
+    app.py                     FastAPI application: startup, endpoints
+    schemas.py                 Request and response bodies
 tests/                         Unit tests (no network, no model download)
 ```
 

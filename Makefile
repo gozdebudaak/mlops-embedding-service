@@ -1,4 +1,4 @@
-.PHONY: help data embed train pipeline promote mlflow-ui lint format test check
+.PHONY: help data embed train pipeline promote mlflow-ui serve lint format test check
 
 help: ## Show the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -20,6 +20,9 @@ promote: ## Point the "champion" alias at the candidate version
 # Port 5001: macOS uses 5000 for AirPlay Receiver.
 mlflow-ui: ## Open the MLflow UI on http://127.0.0.1:5001
 	uv run mlflow ui --backend-store-uri sqlite:///mlflow.db --port 5001
+
+serve: ## Run the inference service on http://127.0.0.1:8000
+	uv run uvicorn embedding_service.service.app:app --host 127.0.0.1 --port 8000
 
 lint: ## Lint with ruff
 	uv run ruff check .
