@@ -109,9 +109,9 @@ uv run python -m embedding_service.pipeline.promote --version 1   # roll back to
 
 ## Inference service
 
-Work in progress (stage 2). At startup the service loads the embedding model
-and the classifier version that the `champion` alias points to, then answers
-requests from memory. It needs the local MLflow registry (`mlflow.db`,
+Work in progress (stage 2). At startup the service loads the embedding model,
+the classifier version that the `champion` alias points to and the catalog
+vectors that classifier was trained on, then answers requests from memory. It needs the local MLflow registry (`mlflow.db`,
 `mlruns/`), so run `make pipeline` and `make promote` first.
 
 ```bash
@@ -130,10 +130,16 @@ curl -s -X POST http://127.0.0.1:8000/embed \
 | `GET /info` | What this process loaded at startup: classifier version and its lineage, embedding model commit, text template version |
 | `POST /embed` | Returns the 384-dimensional vector of one product text, with the model commit and text template that produced it |
 | `POST /predict` | Suggests a product category with its probability, two alternatives and the classifier version that answered |
+| `POST /similar` | Returns the catalog products most similar to one product text (`limit` 1 to 50, default 5) with their cosine similarity |
 
-Measured on an Apple M3 Pro: embedding model load 0.7 s from the local cache,
-classifier load 0.9 s, about 5 ms per `/embed` or `/predict` request after the
-first one.
+Measured on an Apple M3 Pro, one client sending requests one at a time:
+
+| | Value |
+| --- | --- |
+| Startup | embedding model 0.7 s (local cache), classifier 0.9 s, catalog 0.1 s |
+| `/embed`, `/predict` | median 4.5 ms, p95 5.7 ms |
+| `/similar` | median 6.1 ms, p95 7.6 ms |
+| Memory of the process | 634 MB, of which 31 MB are the catalog vectors |
 
 ### Which model version is running
 
@@ -145,7 +151,27 @@ loaded; the registry only says what a new process would load.
 A classifier only works on the vectors it was trained on. At startup the
 service compares the lineage tags of the classifier (embedding model name and
 commit, text template version) with its own settings and refuses to start on
-a mismatch.
+a mismatch. The catalog manifest goes through the same check.
+
+### Similarity search
+
+The classifier version names the batch run it was trained on (`catalog_run_id`).
+The service downloads the catalog of that run from the MLflow artifact store,
+verifies the SHA-256 of the vectors against the manifest and keeps them in
+memory, so classifier and catalog are always released as one unit.
+
+`/similar` embeds the query and scores it against every catalog vector (a dot
+product, which is the cosine similarity for unit-length vectors). The search
+is exact. Time and memory grow linearly with the catalog:
+
+| Products | Vectors in memory | Search time |
+| --- | --- | --- |
+| 20,000 (this catalog) | 31 MB | 1.3 ms |
+| 200,000 | 307 MB | 15 ms |
+| 1,000,000 | 1.5 GB | 88 ms |
+
+Past a few hundred thousand products per replica, an approximate nearest
+neighbour index or a vector database is the usual next step.
 
 ### Parity with the batch job
 
@@ -187,6 +213,7 @@ src/embedding_service/
     promote.py                 Step 4
   service/
     app.py                     FastAPI application: startup, endpoints
+    catalog.py                 Catalog vectors in memory, similarity search
     registry.py                Loads the released classifier, checks it matches the service
     schemas.py                 Request and response bodies
 tests/                         Unit tests (no network, no model download)

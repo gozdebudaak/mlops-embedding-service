@@ -1,8 +1,8 @@
 """Real-time inference API.
 
 The process has two phases. Startup is slow and happens once: the embedding
-model and the released classifier are loaded into memory. After that every
-request is fast, because it only runs the models that are already loaded.
+model, the released classifier and the catalog vectors are loaded into memory.
+After that every request is fast, because it only uses what is already loaded.
 
 Run with: uv run uvicorn embedding_service.service.app:app --port 8000
 """
@@ -20,8 +20,10 @@ from fastapi import FastAPI, Request
 
 from embedding_service.config import load_params
 from embedding_service.embedder import Embedder
-from embedding_service.service.registry import LoadedClassifier, check_compatible, load_classifier
+from embedding_service.service.catalog import Catalog, check_catalog, load_catalog
+from embedding_service.service.registry import LoadedClassifier, check_classifier, load_classifier
 from embedding_service.service.schemas import (
+    CatalogInfo,
     CategoryScore,
     ClassifierInfo,
     EmbeddingModelInfo,
@@ -29,6 +31,9 @@ from embedding_service.service.schemas import (
     InfoResponse,
     PredictResponse,
     ProductText,
+    SimilarProduct,
+    SimilarRequest,
+    SimilarResponse,
 )
 from embedding_service.text import TEXT_TEMPLATE_VERSION, build_text
 
@@ -52,6 +57,7 @@ def embed_product(request: Request, product: ProductText) -> np.ndarray:
 def create_app(
     embedder_loader: Callable[[], Embedder] = load_embedder,
     classifier_loader: Callable[[], LoadedClassifier] = load_classifier,
+    catalog_loader: Callable[[str], Catalog] = load_catalog,
 ) -> FastAPI:
     """Build the application. Tests pass loaders that return fake models."""
 
@@ -65,7 +71,7 @@ def create_app(
         started = time.perf_counter()
         classifier = classifier_loader()
         # A failure here stops the process: no model is better than a wrong one.
-        check_compatible(classifier, embedder)
+        check_classifier(classifier, embedder)
         logger.info(
             "Classifier %s version %s (alias '%s') loaded in %.1fs",
             classifier.name,
@@ -74,8 +80,22 @@ def create_app(
             time.perf_counter() - started,
         )
 
+        # The classifier names the batch run it was trained on. Loading the
+        # catalog of that same run keeps the two released as one unit.
+        started = time.perf_counter()
+        catalog = catalog_loader(classifier.tags["catalog_run_id"])
+        check_catalog(catalog, embedder)
+        logger.info(
+            "Catalog of run %s loaded in %.1fs: %d products, %.0f MB of vectors",
+            catalog.run_id,
+            time.perf_counter() - started,
+            len(catalog.products),
+            catalog.vectors.nbytes / 1e6,
+        )
+
         app.state.embedder = embedder
         app.state.classifier = classifier
+        app.state.catalog = catalog
         app.state.started_at = datetime.now(UTC)
         yield
         # Runs once, after the last request, when the process is asked to stop.
@@ -93,6 +113,7 @@ def create_app(
         """What this process loaded at startup."""
         embedder: Embedder = request.app.state.embedder
         classifier: LoadedClassifier = request.app.state.classifier
+        catalog: Catalog = request.app.state.catalog
         return InfoResponse(
             classifier=ClassifierInfo(
                 name=classifier.name,
@@ -101,6 +122,7 @@ def create_app(
                 git_commit=classifier.tags.get("git_commit"),
                 data_content_sha256=classifier.tags.get("data_content_sha256"),
             ),
+            catalog=CatalogInfo(run_id=catalog.run_id, products=len(catalog.products)),
             embedding_model=EmbeddingModelInfo(
                 name=embedder.params.model_name, revision=embedder.params.model_revision
             ),
@@ -134,6 +156,24 @@ def create_app(
             alternatives=[CategoryScore(category=c, probability=p) for c, p in rest],
             classifier_version=classifier.version,
         )
+
+    @app.post("/similar")
+    def similar(query: SimilarRequest, request: Request) -> SimilarResponse:
+        """Return the catalog products most similar to one product text."""
+        catalog: Catalog = request.app.state.catalog
+        hits = catalog.search(embed_product(request, query), query.limit)
+        results = []
+        for row, score in hits:
+            product = catalog.products.iloc[row]
+            results.append(
+                SimilarProduct(
+                    product_id=str(product["product_id"]),
+                    name=str(product["name"]),
+                    product_type=str(product["product_type"]),
+                    score=score,
+                )
+            )
+        return SimilarResponse(results=results, catalog_run_id=catalog.run_id)
 
     return app
 

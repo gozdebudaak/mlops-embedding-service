@@ -1,9 +1,11 @@
 import numpy as np
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
 from embedding_service.config import EmbeddingParams
 from embedding_service.service.app import create_app
+from embedding_service.service.catalog import Catalog
 from embedding_service.service.registry import LoadedClassifier
 from embedding_service.text import TEXT_TEMPLATE_VERSION, build_text
 
@@ -18,6 +20,13 @@ MATCHING_TAGS = {
     "text_template_version": TEXT_TEMPLATE_VERSION,
     "git_commit": "c0ffee",
     "data_content_sha256": "d474",
+    "catalog_run_id": "run-1",
+}
+
+# The part of the catalog manifest that the service checks at startup.
+MATCHING_MANIFEST = {
+    "embedding_model": {"name": "fake-model", "revision": "abc123"},
+    "text_template_version": TEXT_TEMPLATE_VERSION,
 }
 
 
@@ -53,15 +62,41 @@ def fake_classifier(tags: dict[str, str]) -> LoadedClassifier:
     )
 
 
+def fake_catalog(manifest: dict) -> Catalog:
+    """Four products. The fake query vector is identical to the first one."""
+    return Catalog(
+        run_id="run-1",
+        vectors=np.array(
+            [
+                [0.5, 0.5, 0.5, 0.5],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.5, 0.5, -0.5, -0.5],
+                [-0.5, -0.5, -0.5, -0.5],
+            ],
+            dtype=np.float32,
+        ),
+        products=pd.DataFrame(
+            {
+                "product_id": ["p0", "p1", "p2", "p3"],
+                "name": ["Strap top", "Vest top", "Slim jeans", "Winter boots"],
+                "product_type": ["Vest top", "Vest top", "Trousers", "Boots"],
+            }
+        ),
+        manifest=manifest,
+    )
+
+
 class CountingLoader:
-    """Returns one fixed object and records how many times it was asked for."""
+    """Returns one fixed object and records how it was asked for."""
 
     def __init__(self, loaded: object) -> None:
         self.calls = 0
+        self.arguments: list[tuple] = []
         self.loaded = loaded
 
-    def __call__(self):
+    def __call__(self, *arguments):
         self.calls += 1
+        self.arguments.append(arguments)
         return self.loaded
 
 
@@ -76,8 +111,21 @@ def classifier_loader() -> CountingLoader:
 
 
 @pytest.fixture
-def client(embedder_loader: CountingLoader, classifier_loader: CountingLoader):
-    app = create_app(embedder_loader=embedder_loader, classifier_loader=classifier_loader)
+def catalog_loader() -> CountingLoader:
+    return CountingLoader(fake_catalog(MATCHING_MANIFEST))
+
+
+@pytest.fixture
+def client(
+    embedder_loader: CountingLoader,
+    classifier_loader: CountingLoader,
+    catalog_loader: CountingLoader,
+):
+    app = create_app(
+        embedder_loader=embedder_loader,
+        classifier_loader=classifier_loader,
+        catalog_loader=catalog_loader,
+    )
     # The "with" block runs the startup and shutdown phases around the test.
     with TestClient(app) as test_client:
         yield test_client
@@ -111,7 +159,7 @@ def test_description_is_optional(client: TestClient, embedder_loader: CountingLo
     assert embedder_loader.loaded.seen == ["Strap top"]
 
 
-@pytest.mark.parametrize("path", ["/embed", "/predict"])
+@pytest.mark.parametrize("path", ["/embed", "/predict", "/similar"])
 @pytest.mark.parametrize("body", [{}, {"name": ""}, {"name": "   "}, {"name": "x" * 301}])
 def test_invalid_input_is_rejected(client: TestClient, path: str, body: dict):
     assert client.post(path, json=body).status_code == 422
@@ -143,28 +191,89 @@ def test_info_reports_what_was_loaded(client: TestClient):
         "git_commit": "c0ffee",
         "data_content_sha256": "d474",
     }
+    assert body["catalog"] == {"run_id": "run-1", "products": 4}
     assert body["embedding_model"] == {"name": "fake-model", "revision": "abc123"}
     assert body["text_template_version"] == TEXT_TEMPLATE_VERSION
     assert body["started_at"]
 
 
-def test_models_are_loaded_once_for_many_requests(
-    client: TestClient, embedder_loader: CountingLoader, classifier_loader: CountingLoader
+def test_similar_returns_products_best_first(client: TestClient):
+    response = client.post("/similar", json={"name": "Strap top", "limit": 3})
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["product_id"] for item in body["results"]] == ["p0", "p1", "p2"]
+    assert [item["score"] for item in body["results"]] == pytest.approx([1.0, 0.5, 0.0])
+    assert body["results"][0] == {
+        "product_id": "p0",
+        "name": "Strap top",
+        "product_type": "Vest top",
+        "score": pytest.approx(1.0),
+    }
+    assert body["catalog_run_id"] == "run-1"
+
+
+def test_similar_returns_five_products_by_default(client: TestClient):
+    # The fake catalog has only four products, so all four come back.
+    body = client.post("/similar", json={"name": "Strap top"}).json()
+    assert len(body["results"]) == 4
+
+
+@pytest.mark.parametrize("limit", [0, 51, "many"])
+def test_similar_rejects_invalid_limit(client: TestClient, limit):
+    assert client.post("/similar", json={"name": "Strap top", "limit": limit}).status_code == 422
+
+
+def test_catalog_is_the_one_the_classifier_was_trained_on(
+    client: TestClient, catalog_loader: CountingLoader
+):
+    assert catalog_loader.arguments == [(MATCHING_TAGS["catalog_run_id"],)]
+
+
+def test_everything_is_loaded_once_for_many_requests(
+    client: TestClient,
+    embedder_loader: CountingLoader,
+    classifier_loader: CountingLoader,
+    catalog_loader: CountingLoader,
 ):
     for _ in range(3):
         client.post("/embed", json={"name": "Strap top"})
         client.post("/predict", json={"name": "Strap top"})
-    assert embedder_loader.calls == 1
-    assert classifier_loader.calls == 1
+        client.post("/similar", json={"name": "Strap top"})
+    assert (embedder_loader.calls, classifier_loader.calls, catalog_loader.calls) == (1, 1, 1)
+
+
+LINEAGE_KEYS = ["embedding_model_name", "embedding_model_revision", "text_template_version"]
+
+
+@pytest.mark.parametrize("tag", LINEAGE_KEYS)
+def test_startup_fails_when_classifier_was_trained_on_other_vectors(
+    embedder_loader: CountingLoader, catalog_loader: CountingLoader, tag: str
+):
+    other = fake_classifier({**MATCHING_TAGS, tag: "something-else"})
+    app = create_app(
+        embedder_loader=embedder_loader,
+        classifier_loader=lambda: other,
+        catalog_loader=catalog_loader,
+    )
+    with pytest.raises(RuntimeError, match=tag), TestClient(app):
+        pass
 
 
 @pytest.mark.parametrize(
-    "tag", ["embedding_model_name", "embedding_model_revision", "text_template_version"]
+    "manifest",
+    [
+        {**MATCHING_MANIFEST, "embedding_model": {"name": "other", "revision": "abc123"}},
+        {**MATCHING_MANIFEST, "embedding_model": {"name": "fake-model", "revision": "other"}},
+        {**MATCHING_MANIFEST, "text_template_version": "other"},
+    ],
 )
-def test_startup_fails_when_classifier_was_trained_on_other_vectors(
-    embedder_loader: CountingLoader, tag: str
+def test_startup_fails_when_catalog_was_built_with_other_settings(
+    embedder_loader: CountingLoader, classifier_loader: CountingLoader, manifest: dict
 ):
-    other = fake_classifier({**MATCHING_TAGS, tag: "something-else"})
-    app = create_app(embedder_loader=embedder_loader, classifier_loader=lambda: other)
-    with pytest.raises(RuntimeError, match=tag), TestClient(app):
+    app = create_app(
+        embedder_loader=embedder_loader,
+        classifier_loader=classifier_loader,
+        catalog_loader=lambda run_id: fake_catalog(manifest),
+    )
+    with pytest.raises(RuntimeError, match="Catalog of run run-1"), TestClient(app):
         pass

@@ -48,20 +48,22 @@ def load_classifier(alias: str = CHAMPION_ALIAS) -> LoadedClassifier:
     )
 
 
-def check_compatible(classifier: LoadedClassifier, embedder: Embedder) -> None:
-    """Refuse a classifier that was trained on vectors this service does not build."""
+def check_lineage(owner: str, built_with: dict[str, str], embedder: Embedder) -> None:
+    """Fail when something was built with another embedding model or text template."""
     expected = {
         "embedding_model_name": embedder.params.model_name,
         "embedding_model_revision": embedder.params.model_revision,
         "text_template_version": TEXT_TEMPLATE_VERSION,
     }
     mismatches = [
-        f"{key}: classifier was trained with {classifier.tags.get(key)!r}, service uses {value!r}"
+        f"{key}: built with {built_with.get(key)!r}, service uses {value!r}"
         for key, value in expected.items()
-        if classifier.tags.get(key) != value
+        if built_with.get(key) != value
     ]
     if mismatches:
-        raise RuntimeError(
-            f"{classifier.name} version {classifier.version} does not match this service. "
-            + "; ".join(mismatches)
-        )
+        raise RuntimeError(f"{owner} does not match this service. " + "; ".join(mismatches))
+
+
+def check_classifier(classifier: LoadedClassifier, embedder: Embedder) -> None:
+    """Refuse a classifier that was trained on vectors this service does not build."""
+    check_lineage(f"{classifier.name} version {classifier.version}", classifier.tags, embedder)

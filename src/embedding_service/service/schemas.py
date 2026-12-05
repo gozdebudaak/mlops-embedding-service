@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 
 # Length limits keep one request from holding a CPU core for long. The model
 # reads at most 256 tokens anyway; longer text is cut off silently.
@@ -43,6 +43,26 @@ class PredictResponse(BaseModel):
     classifier_version: str
 
 
+class SimilarRequest(ProductText):
+    """A product text and how many similar catalog products to return."""
+
+    limit: int = Field(default=5, ge=1, le=50)
+
+
+class SimilarProduct(BaseModel):
+    product_id: str
+    name: str
+    product_type: str
+    # Cosine similarity between the query and this product, 1.0 is identical.
+    score: float
+
+
+class SimilarResponse(BaseModel):
+    results: list[SimilarProduct]
+    # The batch run whose vectors were searched.
+    catalog_run_id: str
+
+
 class ClassifierInfo(BaseModel):
     name: str
     version: str
@@ -56,10 +76,16 @@ class EmbeddingModelInfo(BaseModel):
     revision: str
 
 
+class CatalogInfo(BaseModel):
+    run_id: str
+    products: int
+
+
 class InfoResponse(BaseModel):
     """What this process loaded at startup. It does not change until a restart."""
 
     classifier: ClassifierInfo
+    catalog: CatalogInfo
     embedding_model: EmbeddingModelInfo
     text_template_version: str
     started_at: datetime
