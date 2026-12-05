@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated
 
 from pydantic import BaseModel, StringConstraints
@@ -26,3 +27,39 @@ class EmbedResponse(BaseModel):
     # response names the model commit and the text template that produced it.
     embedding_model_revision: str
     text_template_version: str
+
+
+class CategoryScore(BaseModel):
+    category: str
+    probability: float
+
+
+class PredictResponse(BaseModel):
+    category: str
+    probability: float
+    # The next most likely categories, for a caller that shows suggestions.
+    alternatives: list[CategoryScore]
+    # Which registered model version gave this answer.
+    classifier_version: str
+
+
+class ClassifierInfo(BaseModel):
+    name: str
+    version: str
+    loaded_from_alias: str
+    git_commit: str | None
+    data_content_sha256: str | None
+
+
+class EmbeddingModelInfo(BaseModel):
+    name: str
+    revision: str
+
+
+class InfoResponse(BaseModel):
+    """What this process loaded at startup. It does not change until a restart."""
+
+    classifier: ClassifierInfo
+    embedding_model: EmbeddingModelInfo
+    text_template_version: str
+    started_at: datetime

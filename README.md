@@ -109,8 +109,10 @@ uv run python -m embedding_service.pipeline.promote --version 1   # roll back to
 
 ## Inference service
 
-Work in progress (stage 2). The service loads the embedding model once at
-startup and then answers requests from memory.
+Work in progress (stage 2). At startup the service loads the embedding model
+and the classifier version that the `champion` alias points to, then answers
+requests from memory. It needs the local MLflow registry (`mlflow.db`,
+`mlruns/`), so run `make pipeline` and `make promote` first.
 
 ```bash
 make serve   # http://127.0.0.1:8000, interactive API docs on /docs
@@ -125,12 +127,47 @@ curl -s -X POST http://127.0.0.1:8000/embed \
 | Endpoint | What it does |
 | --- | --- |
 | `GET /healthz` | The process is up and able to answer |
+| `GET /info` | What this process loaded at startup: classifier version and its lineage, embedding model commit, text template version |
 | `POST /embed` | Returns the 384-dimensional vector of one product text, with the model commit and text template that produced it |
+| `POST /predict` | Suggests a product category with its probability, two alternatives and the classifier version that answered |
 
-The service builds the model input with the same code as the batch job
-(`text.py`, `embedder.py`), so a product gets the same vector on both sides.
-Measured on an Apple M3 Pro: model load 0.7 s from the local cache, about
-5 ms per `/embed` request after the first one.
+Measured on an Apple M3 Pro: embedding model load 0.7 s from the local cache,
+classifier load 0.9 s, about 5 ms per `/embed` or `/predict` request after the
+first one.
+
+### Which model version is running
+
+The alias is resolved to a version number once, at startup. The loaded model
+stays in memory until the process restarts, so moving `champion` does not
+change a running service. `GET /info` reports what the process actually
+loaded; the registry only says what a new process would load.
+
+A classifier only works on the vectors it was trained on. At startup the
+service compares the lineage tags of the classifier (embedding model name and
+commit, text template version) with its own settings and refuses to start on
+a mismatch.
+
+### Parity with the batch job
+
+Query vectors are compared with catalog vectors, so both must be built the
+same way. Three things keep them aligned:
+
+1. **Shared code.** The service and the batch job build the model input with
+   the same functions (`text.py`, `embedder.py`).
+2. **Recorded versions.** The catalog manifest and every `/embed` response name
+   the embedding model commit and the text template version.
+3. **A measured check.** `make parity` sends 50 catalog products to the running
+   service and compares the answers with the stored catalog vectors. It exits
+   with status 1 if any cosine similarity is below 0.9999.
+
+```bash
+make serve    # terminal 1
+make parity   # terminal 2
+```
+
+A mismatch does not raise an error by itself: the service keeps answering
+HTTP 200. With only the separator of the text template changed, 15% of the
+top-5 similar products and 3% of the predicted categories were different.
 
 ## Project layout
 
@@ -141,7 +178,8 @@ src/embedding_service/
   text.py                      Text preprocessing shared by batch job and service
   embedder.py                  Loads and calls the embedding model (batch job and service)
   lineage.py                   Hashes, git state, library versions
-  tracking.py                  MLflow connection settings
+  parity.py                    Compares vectors of a running service with the catalog
+  tracking.py                  MLflow connection settings, alias names
   pipeline/
     prepare_data.py            Step 1
     embed_catalog.py           Step 2
@@ -149,6 +187,7 @@ src/embedding_service/
     promote.py                 Step 4
   service/
     app.py                     FastAPI application: startup, endpoints
+    registry.py                Loads the released classifier, checks it matches the service
     schemas.py                 Request and response bodies
 tests/                         Unit tests (no network, no model download)
 ```

@@ -14,10 +14,7 @@ from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
 
 from embedding_service.config import load_params
-from embedding_service.pipeline.train_classifier import CANDIDATE_ALIAS
-from embedding_service.tracking import configure_mlflow
-
-CHAMPION_ALIAS = "champion"
+from embedding_service.tracking import CANDIDATE_ALIAS, CHAMPION_ALIAS, configure_mlflow
 
 
 def current_version(client: MlflowClient, name: str, alias: str) -> str | None:

@@ -29,9 +29,7 @@ from embedding_service.config import (
     load_params,
 )
 from embedding_service.lineage import git_state, read_json
-from embedding_service.tracking import configure_mlflow
-
-CANDIDATE_ALIAS = "candidate"
+from embedding_service.tracking import CANDIDATE_ALIAS, configure_mlflow
 
 
 def frequent_class_mask(labels: pd.Series, min_count: int) -> np.ndarray:

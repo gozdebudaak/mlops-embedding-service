@@ -1,4 +1,4 @@
-.PHONY: help data embed train pipeline promote mlflow-ui serve lint format test check
+.PHONY: help data embed train pipeline promote mlflow-ui serve parity lint format test check
 
 help: ## Show the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -23,6 +23,9 @@ mlflow-ui: ## Open the MLflow UI on http://127.0.0.1:5001
 
 serve: ## Run the inference service on http://127.0.0.1:8000
 	uv run uvicorn embedding_service.service.app:app --host 127.0.0.1 --port 8000
+
+parity: ## Compare vectors of the running service with the batch job's
+	uv run python -m embedding_service.parity --url http://127.0.0.1:8000
 
 lint: ## Lint with ruff
 	uv run ruff check .
