@@ -5,8 +5,27 @@
 # service itself, such as its probes and its security context, is written in
 # the templates and is the same everywhere.
 
-# Number of pods.
+# Number of pods, when the autoscaler is off.
 replicaCount: 2
+
+autoscaling:
+  # Let a HorizontalPodAutoscaler set the number of pods from their CPU use.
+  # It needs the metrics API in the cluster (metrics-server), so it is off
+  # by default; "make deploy" switches it on when the API is there.
+  enabled: false
+  # Never fewer: one pod may be lost (a node, a rollout) while the other
+  # serves.
+  minReplicas: 2
+  # Never more: what the environment can pay for or, locally, what the
+  # laptop can run. Beyond it the service refuses (inference.queueLimit).
+  maxReplicas: 5
+  # Average CPU use of the pods, in percent of the CPU they request, that
+  # the autoscaler steers towards. Measured (see "Load test" in the
+  # README): a pod answers fast up to about 45 requests per second, which
+  # is 65 % of its CPU; from 85 % on the wait grows quickly. The room
+  # between target and limit is what carries the traffic while new pods
+  # start.
+  targetCPUUtilizationPercentage: 65
 
 image:
   # Where the image comes from. Locally a bare name (the image is copied to
@@ -47,6 +66,14 @@ inference:
   # number with which 95 % of the answered requests still take less than
   # 250 ms. Here 16 gave 335 ms and 10 gave 194 ms.
   queueLimit: 10
+
+connection:
+  # Seconds after which a pod ends a connection of a caller (with
+  # "Connection: close" on an answer), so that the caller connects again and
+  # the Service chooses a pod again. Without it a pod added by the autoscaler
+  # gets no request from callers that are already connected. About the time
+  # the autoscaler needs to add a pod. 0 switches it off.
+  maxAgeSeconds: 30
 
 service:
   # Port of the Service. The container always listens on 8000.

@@ -210,6 +210,7 @@ scales by adding pods. Both values can be changed without a rebuild:
 | `INFERENCE_THREADS` | 1 | CPU threads one request may use, in torch, numpy and scikit-learn (see [Running the container](#running-the-container)) |
 | `INFERENCE_CONCURRENCY` | 1 | Requests that may run in the models at the same time; the others wait |
 | `INFERENCE_QUEUE_LIMIT` | 10 | Requests a process takes in at the same time: the ones in the models and the ones waiting. One more is refused at once with 503 (see [Load shedding](#load-shedding)) |
+| `CONNECTION_MAX_AGE_SECONDS` | 30 | Seconds after which the process ends a connection of a caller with `Connection: close` on an answer; 0 means never (see [Autoscaling](#autoscaling)) |
 
 `/healthz`, `/readyz` and `/info` do not wait in that queue. With 64 clients
 keeping the service busy, `/healthz` answered in 1 ms; when it shared the
@@ -770,10 +771,14 @@ fixed in the templates.
 | `image.tag` | none, required | Changes with every release. Rendering without it fails: `image.tag is required` |
 | `model.version` | none, required | The version number of the registered classifier. `make deploy` asks the registry which version `champion` points to and passes the number |
 | `image.repository` | `embedding-service` | A bare name locally, the ECR address on AWS |
-| `replicaCount` | 2 | Differs by environment |
+| `replicaCount` | 2 | Differs by environment. Not used when the autoscaler is on |
+| `autoscaling.enabled` | `false` | The autoscaler needs the metrics API in the cluster. `make deploy` sets it to `true` when the API is there (see "Autoscaling") |
+| `autoscaling.minReplicas`, `autoscaling.maxReplicas` | 2, 5 | What an environment needs at least and can pay for at most |
+| `autoscaling.targetCPUUtilizationPercentage` | 65 | Follows from the load test of the environment |
 | `mlflow.trackingUri` | `http://mlflow:5001` | Where the registry is differs by environment |
 | `resources` | 1 CPU, 1Gi | A node type with another CPU may need other numbers |
 | `inference.queueLimit` | 10 | How many requests a pod takes in before it answers "busy". It depends on how fast a CPU of the environment is and is measured with the overload test (see "Load shedding") |
+| `connection.maxAgeSeconds` | 30 | How long a caller keeps one connection, and so how long a new pod waits for its share of the traffic. About the time the autoscaler of the environment needs to add a pod |
 | `service.port` | 80 | |
 | `metrics.serviceMonitor.enabled` | `false` | The object needs the Prometheus Operator in the cluster. `make deploy` sets it to `true` when the cluster knows the kind |
 | `metrics.prometheusRule.enabled` | `false` | The alert rules; the same reason and the same switch |
@@ -837,6 +842,7 @@ page.
 | `embedding_service_requests_total` | counter | `route`, `status` | How many requests per second, and what share fails |
 | `embedding_service_request_duration_seconds` | histogram | `route` | How long a request takes (percentiles), from arrival to answer, waiting included |
 | `embedding_service_requests_in_progress` | gauge | | How many requests are in the process right now; above 1 means a queue |
+| `embedding_service_connections_closed_total` | counter | | How many connections the pod asked its callers to close because they were old enough (see "Autoscaling") |
 | `embedding_service_model_info` | gauge, always 1 | `classifier_version`, `embedding_model_revision`, `catalog_run_id` | Which models this pod loaded |
 
 | Decision | Why |
@@ -1310,6 +1316,10 @@ Found by running it:
   capacity. That is the job of more pods (step 8).
 - The service was back the moment the traffic was: there was no backlog to
   work off.
+- The 194 ms are the result of one ramp. Two later runs with the limit of
+  10 gave 212 ms (the ramp again) and 276 ms (150 requests per second for
+  one minute). On this laptop the limit keeps the p95 near 250 ms, not
+  safely under it.
 - At normal traffic about 1 % of the requests are now refused, and the size
   of the limit did not decide how many: the run with 16 refused more than
   the run with 10. The pod logs show all 147 refusals of that run in three
@@ -1349,6 +1359,175 @@ Not done:
   the fewest in progress. The Service of the cluster spreads connections,
   not requests.
 
+### Autoscaling
+
+A fixed number of pods is too many at night and too few after a campaign
+e-mail. A HorizontalPodAutoscaler (HPA) is a control loop of the cluster that
+changes the number of pods of a Deployment so that a measured value stays
+near a target. Every 15 s:
+
+```
+wanted pods = current pods x (measured value / target), rounded up
+```
+
+Two pods at 72 % CPU with a target of 65 %: 2 x 72 / 65 = 2.2, so 3 pods.
+A difference of less than 10 % changes nothing.
+
+| What | How |
+|---|---|
+| Where the CPU numbers come from | metrics-server (`make metrics-server`): it asks every kubelet every 15 s and offers the latest values through the Kubernetes API (`metrics.k8s.io`). `kubectl top` reads the same API. It keeps no history; Prometheus is not involved |
+| The autoscaler | `templates/hpa.yaml` in the chart, switched on with `autoscaling.enabled`. `make deploy` switches it on when the cluster has the metrics API |
+| The numbers | At least 2 pods, at most 5, target 65 % of the CPU a pod requests |
+| The Deployment | Does not set `replicas` when the autoscaler is on |
+
+```bash
+make metrics-server                                          # once per cluster
+kubectl --context kind-embedding top pods -n embedding       # CPU and memory of each pod, now
+make deploy                                                  # the release now contains the autoscaler
+kubectl --context kind-embedding -n embedding get hpa --watch
+make loadtest-ramp PEAK=160                                  # in a second terminal
+```
+
+| Decision | Why |
+|---|---|
+| CPU as the measured value | A request costs about 15 ms of CPU (see "Load test"), so CPU follows the traffic, and it needs nothing but metrics-server. Its weakness: it ends at 100 %. A pod that refuses half of its requests looks the same as one that is just full |
+| 65 % | Measured: a pod answers fast up to about 45 requests per second, which is 65 % of its CPU; from 85 % on the wait grows quickly. The room in between carries the traffic while a new pod starts |
+| Percent of the request, and requests equal limits | "Utilization" is measured against `resources.requests`. With a request of half a CPU and a limit of one, a full pod would read 200 %. Tried: with that request the autoscaler read 134 % at 80 requests per second and went to the maximum of 5 pods within a minute; with a request of one CPU the same traffic reads 74 % and asks for 3 |
+| At least 2 | One pod can be lost (a node, a rollout) while the other serves |
+| At most 5 | What the laptop runs next to the load generator and Prometheus. Beyond the maximum the pods refuse (see "Load shedding"): the two mechanisms belong together |
+| No `replicas` in the Deployment | The autoscaler writes that field. A chart that writes it too would set the number of pods back at every deploy |
+| The default behaviour | More pods at once (at most double, or 4 more, per 15 s). Fewer pods only when the measured value has asked for fewer during all of the last 5 minutes: traffic that comes back within minutes should not find the pods gone |
+| metrics-server is installed apart from the service | It belongs to the cluster. On EKS it is an add-on that the platform team installs |
+
+The ramp from 20 to 160 requests per second, starting with two pods:
+
+| Second | What happened |
+|---|---|
+| 0 to 96 | 2 pods; the CPU value of the autoscaler rose from 9 % to 61 % |
+| 112 | 72 %: the autoscaler asked for 3 pods |
+| 122 | The third pod was ready, 10 s after the decision |
+| 142 | The autoscaler showed 97 % and did not ask for more: the new pod had no measurement yet and was counted as 0 % |
+| 158 to 300 | 3 pods, 58 to 66 %: at the target. 160 requests per second arrived |
+| 332 | End of the test |
+| 606 | Back to 2 pods, 5 minutes after the CPU value had fallen below the target |
+
+| | 2 pods, no autoscaler | With the autoscaler (3 pods from second 122) |
+|---|---|---|
+| Answered with 200 | 77 % of 33,869 | 74 % of 33,899 |
+| Refused with 503 | 23.0 % | 25.7 % |
+| p95 of the answered requests | 194 ms | 212 ms |
+| Answers per second at the peak | about 105 | about 107 |
+
+The third pod changed nothing. At the peak:
+
+| Pod | Answered per second | Refused per second | CPU cores |
+|---|---|---|---|
+| Old pod 1 | 51 | 28 | 0.94 |
+| Old pod 2 | 52 | 29 | 0.96 |
+| New pod | 0 | 0 | 0.00 |
+
+Found by running it:
+
+- The new pod got no request at all. The load generator keeps its
+  connections open and sends every request over a connection it already
+  has. The Service chooses a pod when a connection is opened, not for each
+  request, and all connections had been opened before the third pod
+  existed. It is the cause of the uneven split between two pods in "Load
+  test", in a worse form.
+- The autoscaler could not see it. It looks at the average: two full pods
+  and an idle one are (94 + 96 + 0) / 3 = 63 %, which is the target. From
+  its point of view the work was done, while a quarter of the requests was
+  refused.
+- This is not a property of the test tool. Every caller that reuses
+  connections behaves like this: another service with a connection pool, a
+  proxy. More pods help only if something spreads requests, not
+  connections, or if connections are closed from time to time. The two
+  ways out are a proxy in front of the pods that balances per request (an
+  ingress or gateway; on AWS the load balancer), or a service that ends its
+  connections after a while. The second is built below.
+- Switching the autoscaler on cost one pod for about 10 s. The deploy that
+  removed `replicas` from the Deployment let the field fall back to its
+  default of 1, and a pod was stopped. In the same second the autoscaler set
+  it to its minimum of 2 (`Current number of replicas below
+  Spec.MinReplicas`) and a new pod started. It happens once, at the switch.
+- A later `make deploy` with 3 pods running left them at 3.
+- From the decision to a ready pod took 10 s here, because the image is on
+  the node and the models load in about 8 s. With an image that has to be
+  pulled, or a node that has to be added first, it is minutes.
+- metrics-server answered 9 s after its installation.
+
+**Giving new pods their share.** The service now ends every connection after
+about 30 s (`CONNECTION_MAX_AGE_SECONDS`, chart value
+`connection.maxAgeSeconds`). It does not cut the connection: it adds the
+header `Connection: close` to one answer. The caller reads the answer, closes
+the connection and opens a new one for its next request, and the Service
+chooses a pod again.
+
+Checked on one connection with one request per second: the 28th answer came
+with `Connection: close` after 27.1 s, status 200, and the next connection
+was ended after 28.1 s. No request failed.
+
+| Decision | Why |
+|---|---|
+| A header on an answer, not a closed socket | The caller knows before it sends the next request. A server that closes a quiet connection may do so in the moment the caller sends on it, and that request fails |
+| An age in seconds, not a number of requests | Callers differ. The load generator here sends about one request per second on a connection, a busy service may send a hundred. What matters is how long a new pod waits for traffic, and that is a time |
+| 30 s | About what the autoscaler needs to add a pod (15 s to decide, 10 s to start). Longer leaves a new pod idle; much shorter only costs the callers handshakes |
+| Each connection gets its own age between 24 and 36 s | Callers that connected in the same second would otherwise all reconnect in the same second, every time |
+| The process remembers connections by the address and port of the caller (`service/connections.py`) | The web server does not tell the application when a connection opens or closes. Entries of connections that the caller closed itself are dropped after a while |
+| On every route | One rule. Probes open a new connection for each check anyway |
+| A counter, `embedding_service_connections_closed_total` | To see that it happens: 4.6 per second at the peak of the test, with 160 connections of about 30 s |
+
+The ramp again, with the autoscaler in all three runs:
+
+| | 20 to 160 in 2 min, connections kept | 20 to 160 in 2 min, connections end after 30 s | 20 to 140 in 6 min, connections end after 30 s |
+|---|---|---|---|
+| Answered with 200 | 74 % of 33,899 | 85 % of 33,899 | 96 % of 49,199 |
+| Refused with 503 | 25.7 % | 14.8 % | 3.9 % |
+| p95 of the answered requests | 212 ms | 277 ms | 198 ms |
+| Pods | 2, then 3 (second 122) | 2, 3 (122), 4 (188), 5 (245) | 2, 3 (255), 4 (373), 5 (459) |
+| Most answers per second | about 107 | about 140 | about 137, nearly all that arrived |
+| Answers per second of each pod at the peak | 51, 52, 0 | 37, 30, 28, 26, 22 | not sampled |
+
+```bash
+make loadtest-ramp PEAK=140 RAMP=6m HOLD=2m    # the third run
+```
+
+Found by running it:
+
+- New pods now get their share. The third pod answered 35 requests per
+  second within 40 s of being ready.
+- The autoscaler follows traffic that grows by 20 requests per second per
+  minute, and not traffic that grows by 70. One step takes about a minute:
+  up to 15 s until metrics-server has the higher CPU value, up to 15 s until
+  the loop runs, 10 s for the pod to start, up to 36 s until the connections
+  have moved. And one step added one pod, which is worth about 45 requests
+  per second. CPU cannot ask for more: it ends at 100 %, so two full pods
+  read as "a little too much" whether they refuse 5 % or 50 %.
+- What was still refused in the slow ramp came in bursts: in the second
+  after :16 of most minutes (75, 55, 68 and 69 refusals within one second;
+  the stalls of the laptop, see "Load test"), and in the half minute before
+  a new pod had its share.
+- The share of failed requests stayed above the objective of 1 % in all
+  three runs. During a scale-out some requests are refused, and the load
+  test counts each of them. A caller that waits the `Retry-After` second and
+  tries again would have been answered.
+- 140 requests per second took 5 pods; by the numbers of "Load test" 4
+  should do. With several pods busy at once an answer cost about 20 ms of
+  CPU instead of 15 (27 ms with five pods in the fast ramp). The laptop has
+  6 fast and 6 slow cores, which is the likely reason; it was not verified.
+  Capacity measured on a laptop does not carry over to a cluster.
+- After the fast ramp the pods went from 5 to 4 and then to 2, about 4.5
+  minutes after the test had ended.
+
+Not done:
+
+- A measured value that does not end at 100 %, such as requests per second
+  and pod (through the custom metrics API, or KEDA). The autoscaler could
+  then add several pods in one step.
+- More pods before a known peak (a campaign e-mail has a send time):
+  a higher minimum for those hours.
+- A caller that retries (see "Load shedding").
+
 ## Project layout
 
 ```
@@ -1359,6 +1538,7 @@ k8s/
   kind-cluster.yaml            The local Kubernetes cluster (kind), as a file
   mlflow-external.yaml         Namespace (with its pod security rule), and a cluster name for the MLflow server on the laptop
   monitoring-values.yaml       Which parts of kube-prometheus-stack run in the local cluster (Prometheus, Grafana)
+  metrics-server-values.yaml   Settings of metrics-server in the local cluster (CPU and memory of pods, for the autoscaler)
   loadtest-namespace.yaml      Namespace of the load generator
   loadtest-job.yaml            One run of the load test: k6 as a Job
 loadtest/
@@ -1375,6 +1555,7 @@ charts/embedding-service/      Helm chart of the inference service
     _helpers.tpl               Labels shared by the templates
     deployment.yaml            Deployment: pods, probes, resources, security context
     service.yaml               Service: one address for the pods
+    hpa.yaml                   HorizontalPodAutoscaler: the number of pods follows their CPU use (optional)
     servicemonitor.yaml        Tells Prometheus to scrape the pods (optional)
     dashboard.yaml             ConfigMap that carries the dashboard to Grafana
     prometheusrule.yaml        The alert rules of the service (optional)
@@ -1395,6 +1576,7 @@ src/embedding_service/
     __init__.py                Limits library thread pools before they are loaded
     app.py                     FastAPI application: startup, endpoints
     catalog.py                 Catalog vectors in memory, similarity search
+    connections.py             Ends connections that have been open long enough, so that new pods get traffic
     metrics.py                 Prometheus metrics of the service
     registry.py                Loads the classifier (pinned version or alias), checks it matches the service
     schemas.py                 Request and response bodies

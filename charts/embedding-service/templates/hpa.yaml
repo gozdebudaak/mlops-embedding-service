@@ -1,0 +1,44 @@
+{{- if .Values.autoscaling.enabled }}
+{{/*
+How many pods run, decided by the traffic.
+
+A HorizontalPodAutoscaler is a control loop in the cluster. Every 15 s it
+reads the CPU use of the pods of the Deployment (from metrics-server),
+compares the average with the target and writes a new number of pods into
+the Deployment:
+
+    wanted pods = current pods x (measured / target), rounded up
+
+"Utilization" is a share of the CPU a pod requests (resources.requests),
+not of the node and not of the limit. A pod without a CPU request cannot be
+scaled this way.
+
+With the autoscaler on, the Deployment template does not set "replicas":
+two writers of one field would undo each other at every deploy.
+
+Nothing is set under "behavior", so the defaults hold: more pods at once
+when the metric asks for them (at most double, or 4 more, per 15 s); fewer
+pods only when the metric has asked for fewer during all of the last
+5 minutes.
+*/}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "embedding-service.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ .Release.Name }}
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}

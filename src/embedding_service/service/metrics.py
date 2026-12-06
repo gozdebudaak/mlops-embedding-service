@@ -64,6 +64,15 @@ class ServiceMetrics:
             "Requests that have arrived and are not answered yet.",
             registry=self.registry,
         )
+        # Connections this process asked its callers to close because they
+        # had been open long enough (see connections.py). Zero for a long
+        # time means callers never keep a connection that long, or the
+        # setting is off.
+        self.connections_closed = Counter(
+            "embedding_service_connections_closed",
+            'Answers sent with "Connection: close" to end an old connection.',
+            registry=self.registry,
+        )
         # Always 1; the information is in the labels. It lets a dashboard
         # show which model version each pod serves.
         self.model_info = Gauge(

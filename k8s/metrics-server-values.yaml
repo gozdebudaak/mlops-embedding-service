@@ -1,0 +1,16 @@
+# Values for the metrics-server chart in the local cluster
+# ("make metrics-server").
+#
+# metrics-server asks the kubelet of every node, every 15 s, how much CPU and
+# memory each container uses, keeps the latest value in memory and offers it
+# through the Kubernetes API (metrics.k8s.io). "kubectl top" and the
+# HorizontalPodAutoscaler read it there. It is not a monitoring system: it
+# has no history, only "now". EKS does not install it either; there it is an
+# add-on.
+
+args:
+  # The kubelets of a kind cluster present certificates that no authority
+  # known to metrics-server has signed, so it is told not to check them.
+  # For a local cluster only: on a real cluster the certificates are
+  # checked.
+  - --kubelet-insecure-tls

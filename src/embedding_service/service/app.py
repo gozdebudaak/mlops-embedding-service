@@ -26,6 +26,7 @@ from embedding_service.config import load_params
 from embedding_service.embedder import Embedder, set_inference_threads
 from embedding_service.service import INFERENCE_THREADS_ENV
 from embedding_service.service.catalog import Catalog, check_catalog, load_catalog
+from embedding_service.service.connections import ConnectionAges
 from embedding_service.service.metrics import UNMEASURED_PATHS, ServiceMetrics
 from embedding_service.service.registry import LoadedClassifier, check_classifier, load_classifier
 from embedding_service.service.schemas import (
@@ -81,6 +82,17 @@ INFERENCE_QUEUE_LIMIT_ENV = "INFERENCE_QUEUE_LIMIT"
 DEFAULT_QUEUE_LIMIT = 10
 # What a refused caller is told to wait, in seconds (the Retry-After header).
 RETRY_AFTER_SECONDS = 1
+
+# CONNECTION_MAX_AGE_SECONDS: how long a caller may keep one connection open
+# before the process ends it with "Connection: close" (see connections.py).
+# 0 means never.
+#
+# The value is how long a new pod waits for its share of the traffic. It
+# should not be longer than the autoscaler takes to add a pod (15 s to
+# decide, about 10 s to start one here), or the pod is there and idle. Much
+# shorter only costs: every new connection is a handshake for the caller.
+CONNECTION_MAX_AGE_ENV = "CONNECTION_MAX_AGE_SECONDS"
+DEFAULT_CONNECTION_MAX_AGE = 30
 
 
 def setting(name: str, default: int = 1) -> int:
@@ -190,6 +202,9 @@ def create_app(
     app.state.ready = False
     # Requests that are inside the model endpoints right now.
     app.state.admitted = 0
+    app.state.connections = ConnectionAges(
+        setting(CONNECTION_MAX_AGE_ENV, DEFAULT_CONNECTION_MAX_AGE)
+    )
 
     # The door of the model endpoints. It runs on the event loop before a
     # request joins the queue of the models, so refusing costs no model time,
@@ -236,6 +251,17 @@ def create_app(
             # look fast exactly when it is turning callers away.
             if not getattr(request.state, "refused", False):
                 metrics.duration.labels(route=route_label).observe(time.perf_counter() - started)
+
+    # Ends a connection that has been open long enough, by saying so in the
+    # answer. The caller then connects again and the Service chooses a pod
+    # again, so pods that were added since get their share.
+    @app.middleware("http")
+    async def retire_connection(request: Request, call_next: Callable) -> Response:
+        response = await call_next(request)
+        if request.app.state.connections.should_close(request.client):
+            response.headers["Connection"] = "close"
+            metrics.connections_closed.inc()
+        return response
 
     # The four endpoints below are "async def": they run on the event loop
     # and never wait in the queue of the model endpoints, so they stay fast
@@ -285,6 +311,7 @@ def create_app(
             inference_threads=request.app.state.inference_threads,
             inference_concurrency=request.app.state.inference_concurrency,
             inference_queue_limit=request.app.state.queue_limit,
+            connection_max_age_seconds=request.app.state.connections.max_age,
             started_at=request.app.state.started_at,
         )
 

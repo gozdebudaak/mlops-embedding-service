@@ -95,4 +95,6 @@ class InfoResponse(BaseModel):
     inference_concurrency: int
     # Requests taken in at the same time; one more is refused with 503.
     inference_queue_limit: int
+    # Seconds after which a connection is ended with "Connection: close".
+    connection_max_age_seconds: int
     started_at: datetime

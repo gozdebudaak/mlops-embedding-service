@@ -1,5 +1,5 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
-	cluster cluster-registry cluster-load deploy forward monitoring prometheus grafana loadtest loadtest-ramp cluster-delete \
+	cluster cluster-registry cluster-load deploy forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp cluster-delete \
 	lint format test check
 
 help: ## Show the available targets
@@ -102,12 +102,15 @@ cluster-load: ## Copy the image to the worker nodes of the local cluster
 #
 # The ServiceMonitor (how Prometheus finds the pods) and the PrometheusRule
 # (the alerts) are part of the release when the cluster knows those kinds of
-# objects, that is after "make monitoring".
+# objects, that is after "make monitoring". In the same way the autoscaler is
+# part of the release when the cluster offers the metrics API, that is after
+# "make metrics-server".
 RELEASE ?= embedding-service
 CHART = charts/embedding-service
 HELM = helm --kube-context kind-$(CLUSTER) --namespace embedding
 MODEL_VERSION ?= $(shell uv run python -m embedding_service.pipeline.released_version)
 PROMETHEUS_OPERATOR ?= $(shell $(KUBECTL) get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1 && echo true || echo false)
+AUTOSCALING ?= $(shell $(KUBECTL) get apiservice v1beta1.metrics.k8s.io >/dev/null 2>&1 && echo true || echo false)
 
 deploy: ## Install or upgrade the Helm release of the service in the local cluster
 	$(HELM) upgrade --install $(RELEASE) $(CHART) \
@@ -115,6 +118,7 @@ deploy: ## Install or upgrade the Helm release of the service in the local clust
 		--set-string model.version=$(MODEL_VERSION) \
 		--set metrics.serviceMonitor.enabled=$(PROMETHEUS_OPERATOR) \
 		--set metrics.prometheusRule.enabled=$(PROMETHEUS_OPERATOR) \
+		--set autoscaling.enabled=$(AUTOSCALING) \
 		--wait --timeout 3m --rollback-on-failure
 
 # The Service has an address inside the cluster only. This opens a tunnel
@@ -138,6 +142,20 @@ monitoring: ## Install Prometheus and Grafana in the local cluster (namespace "m
 		--namespace monitoring --create-namespace \
 		--values k8s/monitoring-values.yaml \
 		--wait --timeout 5m
+
+# The source of "how much CPU does each pod use right now" for the
+# autoscaler and for "kubectl top" (k8s/metrics-server-values.yaml). It
+# belongs to the cluster, not to the service, so it is installed into
+# kube-system, once.
+METRICS_SERVER_CHART_VERSION ?= 3.14.0
+
+metrics-server: ## Install metrics-server in the local cluster (needed by the autoscaler)
+	helm --kube-context kind-$(CLUSTER) upgrade --install metrics-server metrics-server \
+		--repo https://kubernetes-sigs.github.io/metrics-server/ \
+		--version $(METRICS_SERVER_CHART_VERSION) \
+		--namespace kube-system \
+		--values k8s/metrics-server-values.yaml \
+		--wait --timeout 3m
 
 prometheus: ## Reach Prometheus in the cluster on http://127.0.0.1:9090
 	$(KUBECTL) -n monitoring port-forward service/monitoring-prometheus 9090:9090
@@ -211,4 +229,5 @@ check: ## Everything that must pass before a push
 	uv run ruff format --check .
 	uv run pytest
 	helm lint $(CHART) --set image.tag=lint --set-string model.version=1 \
-		--set metrics.serviceMonitor.enabled=true --set metrics.prometheusRule.enabled=true --quiet
+		--set metrics.serviceMonitor.enabled=true --set metrics.prometheusRule.enabled=true \
+		--set autoscaling.enabled=true --quiet

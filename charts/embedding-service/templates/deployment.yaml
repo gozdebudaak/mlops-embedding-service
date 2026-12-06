@@ -17,7 +17,10 @@ metadata:
   labels:
     {{- include "embedding-service.labels" . | nindent 4 }}
 spec:
+  # With the autoscaler on, the number of pods is its field (see hpa.yaml).
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "embedding-service.selectorLabels" . | nindent 6 }}
@@ -80,6 +83,10 @@ spec:
             # (503) instead of letting them wait.
             - name: INFERENCE_QUEUE_LIMIT
               value: {{ .Values.inference.queueLimit | quote }}
+            # After how many seconds the pod ends a connection of a caller,
+            # so that the Service can choose a pod again.
+            - name: CONNECTION_MAX_AGE_SECONDS
+              value: {{ .Values.connection.maxAgeSeconds | quote }}
           # Requests are what the scheduler reserves on a node for this pod.
           # Limits are what the kernel enforces: above the CPU limit the
           # container is paused until the next 100 ms period, above the

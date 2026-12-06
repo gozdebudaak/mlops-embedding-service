@@ -10,6 +10,7 @@ from embedding_service.config import EmbeddingParams
 from embedding_service.service import limit_library_threads
 from embedding_service.service.app import create_app
 from embedding_service.service.catalog import Catalog
+from embedding_service.service.connections import ConnectionAges
 from embedding_service.service.registry import LoadedClassifier
 from embedding_service.text import TEXT_TEMPLATE_VERSION, build_text
 
@@ -238,6 +239,7 @@ def test_info_reports_what_was_loaded(client: TestClient):
     assert body["embedding_model"] == {"name": "fake-model", "revision": "abc123"}
     assert body["text_template_version"] == TEXT_TEMPLATE_VERSION
     assert (body["inference_threads"], body["inference_concurrency"]) == (1, 1)
+    assert body["connection_max_age_seconds"] == 30
     assert body["started_at"]
 
 
@@ -506,3 +508,54 @@ def test_queue_limit_comes_from_the_environment(busy_service) -> None:
 
 def test_queue_limit_has_a_default(client: TestClient) -> None:
     assert client.get("/info").json()["inference_queue_limit"] == 10
+
+
+class HandClock:
+    """A clock the test moves by hand."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_an_old_connection_is_ended_with_the_answer(client: TestClient) -> None:
+    clock = HandClock()
+    client.app.state.connections = ConnectionAges(30, clock=clock, spread=lambda low, high: 1.0)
+
+    first = client.post("/predict", json={"name": "Slim fit jeans"})
+    clock.now = 31
+    last = client.post("/predict", json={"name": "Slim fit jeans"})
+    after = client.post("/predict", json={"name": "Slim fit jeans"})
+
+    assert "connection" not in first.headers
+    # The request is answered as usual; only the header is added.
+    assert (last.status_code, last.headers["connection"]) == (200, "close")
+    assert "connection" not in after.headers
+
+
+def test_ended_connections_are_counted(client: TestClient) -> None:
+    clock = HandClock()
+    client.app.state.connections = ConnectionAges(30, clock=clock, spread=lambda low, high: 1.0)
+    client.get("/healthz")
+    clock.now = 31
+    client.get("/healthz")
+
+    assert "embedding_service_connections_closed_total 1.0" in metric_lines(client)
+
+
+def test_connection_age_comes_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    embedder_loader: CountingLoader,
+    classifier_loader: CountingLoader,
+    catalog_loader: CountingLoader,
+) -> None:
+    monkeypatch.setenv("CONNECTION_MAX_AGE_SECONDS", "0")
+    app = create_app(
+        embedder_loader=embedder_loader,
+        classifier_loader=classifier_loader,
+        catalog_loader=catalog_loader,
+    )
+    with TestClient(app) as started:
+        assert started.get("/info").json()["connection_max_age_seconds"] == 0
