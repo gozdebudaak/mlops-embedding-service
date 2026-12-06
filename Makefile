@@ -1,5 +1,5 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
-	cluster cluster-registry cluster-load deploy forward monitoring prometheus cluster-delete \
+	cluster cluster-registry cluster-load deploy forward monitoring prometheus grafana cluster-delete \
 	lint format test check
 
 help: ## Show the available targets
@@ -100,19 +100,21 @@ cluster-load: ## Copy the image to the worker nodes of the local cluster
 # is given ("make deploy MODEL_VERSION=3"), the registry is asked once, here,
 # which version "champion" points to; the pods get the number.
 #
-# The ServiceMonitor (how Prometheus finds the pods) is part of the release
-# when the cluster knows that kind of object, that is after "make monitoring".
+# The ServiceMonitor (how Prometheus finds the pods) and the PrometheusRule
+# (the alerts) are part of the release when the cluster knows those kinds of
+# objects, that is after "make monitoring".
 RELEASE ?= embedding-service
 CHART = charts/embedding-service
 HELM = helm --kube-context kind-$(CLUSTER) --namespace embedding
 MODEL_VERSION ?= $(shell uv run python -m embedding_service.pipeline.released_version)
-SERVICE_MONITOR ?= $(shell $(KUBECTL) get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1 && echo true || echo false)
+PROMETHEUS_OPERATOR ?= $(shell $(KUBECTL) get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1 && echo true || echo false)
 
 deploy: ## Install or upgrade the Helm release of the service in the local cluster
 	$(HELM) upgrade --install $(RELEASE) $(CHART) \
 		--set image.tag=$(IMAGE_TAG) \
 		--set-string model.version=$(MODEL_VERSION) \
-		--set metrics.serviceMonitor.enabled=$(SERVICE_MONITOR) \
+		--set metrics.serviceMonitor.enabled=$(PROMETHEUS_OPERATOR) \
+		--set metrics.prometheusRule.enabled=$(PROMETHEUS_OPERATOR) \
 		--wait --timeout 3m --rollback-on-failure
 
 # The Service has an address inside the cluster only. This opens a tunnel
@@ -129,7 +131,7 @@ forward: ## Reach the service in the cluster on http://127.0.0.1:8000
 # the service.
 MONITORING_CHART_VERSION ?= 94.5.0
 
-monitoring: ## Install Prometheus in the local cluster (namespace "monitoring")
+monitoring: ## Install Prometheus and Grafana in the local cluster (namespace "monitoring")
 	helm --kube-context kind-$(CLUSTER) upgrade --install monitoring kube-prometheus-stack \
 		--repo https://prometheus-community.github.io/helm-charts \
 		--version $(MONITORING_CHART_VERSION) \
@@ -139,6 +141,9 @@ monitoring: ## Install Prometheus in the local cluster (namespace "monitoring")
 
 prometheus: ## Reach Prometheus in the cluster on http://127.0.0.1:9090
 	$(KUBECTL) -n monitoring port-forward service/monitoring-prometheus 9090:9090
+
+grafana: ## Reach Grafana in the cluster on http://127.0.0.1:3000
+	$(KUBECTL) -n monitoring port-forward service/monitoring-grafana 3000:80
 
 cluster-delete: ## Delete the local cluster and everything in it
 	kind delete cluster --name $(CLUSTER)
@@ -157,4 +162,4 @@ check: ## Everything that must pass before a push
 	uv run ruff format --check .
 	uv run pytest
 	helm lint $(CHART) --set image.tag=lint --set-string model.version=1 \
-		--set metrics.serviceMonitor.enabled=true --quiet
+		--set metrics.serviceMonitor.enabled=true --set metrics.prometheusRule.enabled=true --quiet

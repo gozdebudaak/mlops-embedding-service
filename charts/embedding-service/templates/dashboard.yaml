@@ -1,0 +1,22 @@
+{{/*
+The Grafana dashboard of the service, as a ConfigMap.
+
+Grafana is not told about it. A small container next to Grafana (a
+"sidecar") watches the cluster for ConfigMaps with the label
+"grafana_dashboard" and hands their content to Grafana. The dashboard is a
+file in git that is released with the service: a new metric and the panel
+that shows it arrive in the same release, and a Grafana that is rebuilt has
+its dashboards again.
+
+In a cluster without Grafana this is a ConfigMap nobody reads.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-dashboard
+  labels:
+    {{- include "embedding-service.labels" . | nindent 4 }}
+    grafana_dashboard: "1"
+data:
+  embedding-service.json: |-
+    {{- .Files.Get "dashboards/embedding-service.json" | nindent 4 }}

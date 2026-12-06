@@ -52,3 +52,7 @@ metrics:
     enabled: false
     # How often each pod is asked.
     interval: 15s
+  prometheusRule:
+    # The alert rules of the service. Like the ServiceMonitor, an object of a
+    # kind that only exists with the Prometheus Operator.
+    enabled: false

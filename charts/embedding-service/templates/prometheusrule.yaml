@@ -1,0 +1,112 @@
+{{- if .Values.metrics.prometheusRule.enabled }}
+{{/*
+The alerts of the service.
+
+A dashboard needs someone to look at it. An alert rule is a query that
+Prometheus runs every 15 s on its own; when it returns something for longer
+than "for", the alert fires. Like the ServiceMonitor, a PrometheusRule is a
+kind of object the Prometheus Operator adds, and it ships with the service:
+the people who know what "broken" means for this service write its alerts.
+
+The first three alerts are about what a caller notices (errors, slowness,
+waiting). The others point at a cause. The numbers are a starting point;
+they belong to an agreed service level once there is one.
+
+"severity: critical" means someone is woken up, "warning" means it is looked
+at during the day. Sending them anywhere (Alertmanager) is not part of this
+chart.
+
+The text in backticks is not rendered by Helm: Prometheus fills it in when
+the alert fires.
+*/}}
+{{- $service := printf "namespace=%q, job=%q" .Release.Namespace .Release.Name }}
+{{- $objects := printf "namespace=%q" .Release.Namespace }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "embedding-service.labels" . | nindent 4 }}
+spec:
+  groups:
+    - name: {{ .Release.Name }}
+      rules:
+        # More than 1 % of the answers are server errors. "or vector(0)"
+        # keeps the query alive when no request has failed yet.
+        - alert: EmbeddingServiceErrors
+          expr: |
+            (sum(rate(embedding_service_requests_total{ {{ $service }}, status=~"5.."}[5m])) or vector(0))
+              / sum(rate(embedding_service_requests_total{ {{ $service }} }[5m])) > 0.01
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: The embedding service answers with server errors
+            description: {{`"{{ $value | humanizePercentage }} of the requests of the last 5 minutes got a 5xx answer. Dashboard: 'Requests by route and status', then 'Requests by model version' and 'Container restarts'."`}}
+        # Requests are slow for the caller, whatever the reason. A caller
+        # that gives up after a timeout is not counted as an error by the
+        # server: this alert and the next one see that case.
+        - alert: EmbeddingServiceSlow
+          expr: |
+            histogram_quantile(0.95, sum by (le) (
+              rate(embedding_service_request_duration_seconds_bucket{ {{ $service }}, route!="unmatched"}[5m]))) > 0.5
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: The embedding service is slow
+            description: {{`"The slowest 5 % of the requests of the last 5 minutes took longer than {{ $value | humanizeDuration }}. Dashboard: 'Requests in progress per pod' (queueing?), 'CPU throttled', 'Memory per pod'."`}}
+        # Saturation: a pod runs one model call at a time, so with 5
+        # requests inside, each one waits for four others.
+        - alert: EmbeddingServiceQueueing
+          expr: |
+            avg_over_time(embedding_service_requests_in_progress{ {{ $service }} }[5m]) > 4
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Requests are waiting in a pod of the embedding service
+            description: {{`"Pod {{ $labels.pod }} had {{ $value | humanize }} requests in progress on average over 5 minutes. More traffic than the pods can serve: more replicas are needed."`}}
+        # Prometheus gets metrics from no pod of the service. "absent"
+        # because a pod that is gone leaves no series behind: a query on the
+        # request metrics would return nothing, and nothing never fires.
+        - alert: EmbeddingServiceDown
+          expr: |
+            absent(up{ {{ $service }} } == 1)
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: No pod of the embedding service can be scraped
+            description: "Prometheus reaches no pod of the service: the pods are down, or they are no longer found (ServiceMonitor, labels)."
+        # Fewer ready pods than the Deployment asks for, for longer than a
+        # rollout takes.
+        - alert: EmbeddingServicePodsUnavailable
+          expr: |
+            kube_deployment_status_replicas_unavailable{ {{ $objects }}, deployment={{ .Release.Name | quote }} } > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Pods of the embedding service are not ready
+            description: {{`"{{ $value }} pod(s) of the Deployment have not been ready for 10 minutes. A rollout that hangs, a pod that cannot start (registry, memory), or a node that is gone."`}}
+        - alert: EmbeddingServiceRestarting
+          expr: |
+            increase(kube_pod_container_status_restarts_total{ {{ $objects }}, container="service"}[30m]) > 2
+          labels:
+            severity: warning
+          annotations:
+            summary: A container of the embedding service keeps restarting
+            description: {{`"Pod {{ $labels.pod }} was restarted {{ $value | humanize }} times in 30 minutes. A liveness probe that fails or a memory limit that is hit: 'kubectl describe pod' shows the last reason."`}}
+        # Two versions of the classifier answer side by side for longer than
+        # a rollout takes: a rollout that stopped half-way.
+        - alert: EmbeddingServiceMixedModelVersions
+          expr: |
+            count(count by (classifier_version) (embedding_service_model_info{ {{ $service }} })) > 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: Pods of the embedding service serve different model versions
+            description: {{`"{{ $value }} versions of the classifier have been serving for 15 minutes. Dashboard: 'Pods by model version'. 'helm history' shows the release that did not finish."`}}
+{{- end }}
