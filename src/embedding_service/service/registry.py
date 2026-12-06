@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +15,12 @@ from embedding_service.embedder import Embedder
 from embedding_service.text import TEXT_TEMPLATE_VERSION
 from embedding_service.tracking import CHAMPION_ALIAS, connect
 
+# A version number of the registered model. When it is set, the service loads
+# exactly that version and does not read the alias. The Helm chart sets it, so
+# that which model runs is part of the release and not decided by each pod at
+# the moment it happens to start.
+MODEL_VERSION_ENV = "MODEL_VERSION"
+
 
 @dataclass(frozen=True)
 class LoadedClassifier:
@@ -21,8 +28,9 @@ class LoadedClassifier:
 
     name: str
     version: str
-    # The alias that pointed to this version at load time. It may have moved since.
-    loaded_from_alias: str
+    # The alias that pointed to this version at load time (it may have moved
+    # since), or None when the version was given by number.
+    loaded_from_alias: str | None
     tags: dict[str, str]
     model: Any
 
@@ -33,16 +41,28 @@ class LoadedClassifier:
         return [(str(self.model.classes_[i]), float(probabilities[i])) for i in best]
 
 
-def load_classifier(alias: str = CHAMPION_ALIAS) -> LoadedClassifier:
-    """Resolve the alias to a version number once, then load exactly that version."""
+def load_classifier(alias: str = CHAMPION_ALIAS, version: str | None = None) -> LoadedClassifier:
+    """Load one version of the registered model.
+
+    With a version number (the argument, or MODEL_VERSION in the environment)
+    exactly that version is loaded. Without one, the alias is resolved to a
+    version number once, and that version is loaded.
+    """
     name = load_params().mlflow.registered_model_name
     connect()
-    record = MlflowClient().get_model_version_by_alias(name, alias)
+    client = MlflowClient()
+    version = version or os.environ.get(MODEL_VERSION_ENV) or None
+    if version:
+        record = client.get_model_version(name, version)
+        loaded_from_alias = None
+    else:
+        record = client.get_model_version_by_alias(name, alias)
+        loaded_from_alias = alias
     model = mlflow.sklearn.load_model(f"models:/{name}/{record.version}")
     return LoadedClassifier(
         name=name,
         version=str(record.version),
-        loaded_from_alias=alias,
+        loaded_from_alias=loaded_from_alias,
         tags=dict(record.tags),
         model=model,
     )

@@ -66,7 +66,8 @@ class SimilarResponse(BaseModel):
 class ClassifierInfo(BaseModel):
     name: str
     version: str
-    loaded_from_alias: str
+    # None when the version was pinned by number (MODEL_VERSION).
+    loaded_from_alias: str | None
     git_commit: str | None
     data_content_sha256: str | None
 

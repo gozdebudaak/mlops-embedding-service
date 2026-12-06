@@ -46,9 +46,10 @@ product catalog -> batch embedding job -+
 | Docker | Building and running the container image | 29.8 |
 | [kind](https://kind.sigs.k8s.io/) | Local Kubernetes cluster (`brew install kind`) | 0.33 |
 | kubectl | Talking to the cluster (comes with Docker Desktop) | 1.36 |
+| [Helm](https://helm.sh/) | Installing the service into the cluster (`brew install helm`) | 4.3 |
 
-Later stages also need Helm, Terraform and the AWS CLI; they are listed here
-when they are first used.
+Later stages also need Terraform and the AWS CLI; they are listed here when
+they are first used.
 
 ## Setup
 
@@ -220,6 +221,10 @@ stays in memory until the process restarts, so moving `champion` does not
 change a running service. `GET /info` reports what the process actually
 loaded; the registry only says what a new process would load.
 
+When `MODEL_VERSION` is set, the service loads that version number and does
+not read the alias at all (`/info` then shows `loaded_from_alias: null`). The
+Helm chart always sets it: see "Releasing a model version" below.
+
 A classifier only works on the vectors it was trained on. At startup the
 service compares the lineage tags of the classifier (embedding model name and
 commit, text template version) with its own settings and refuses to start on
@@ -316,10 +321,12 @@ an MLflow server (`MLFLOW_TRACKING_URI=http://127.0.0.1:5001`) and running
 make image    # docker build -t embedding-service:<git commit> .
 ```
 
-The tag is the short hash of the commit the image was built from, with
-`-dirty` added when the working tree has uncommitted changes
-(`embedding-service:d534a73-dirty`). A tag then names one content and is never
-reused; see [Image tags](#image-tags).
+The tag is the short hash of the commit the image was built from
+(`embedding-service:32ff1f4`). When the working tree has uncommitted changes,
+`-dirty-` and a hash of those changes are added
+(`embedding-service:32ff1f4-dirty-c2d0c2a`), so that two different sets of
+changes never share a tag. A tag then names one content and is never reused;
+see [Image tags](#image-tags).
 
 The image holds Python, the run-time dependencies, the embedding model and the
 service code. It is built in two stages: the build stage has `uv` and does the
@@ -595,11 +602,11 @@ make promote
 ### Deployment and Service
 
 ```bash
-make deploy     # apply k8s/embedding-service.yaml, wait for the rollout
+make deploy     # install or upgrade the Helm release, wait for the rollout
 make forward    # tunnel from http://127.0.0.1:8000 to the Service (for a look)
 ```
 
-`k8s/embedding-service.yaml` holds two objects:
+The chart (see [Helm chart](#helm-chart)) holds two objects:
 
 | Object | What it is for |
 |---|---|
@@ -737,6 +744,175 @@ A Deployment that breaks the rule is not refused itself: only its pods are.
 It shows as a Deployment that never becomes ready, and the reason is in the
 events of the ReplicaSet.
 
+### Helm chart
+
+The Deployment and the Service are templates in `charts/embedding-service/`.
+A release is the chart rendered with a set of values and installed under a
+name; every change of it is a numbered revision that Helm stores in the
+namespace (a Secret per revision).
+
+```bash
+make image cluster-load deploy                # build, copy to the nodes, release
+make deploy IMAGE_TAG=32ff1f4                 # release the image of one commit
+make deploy MODEL_VERSION=4                   # release one version of the classifier
+helm template embedding-service charts/embedding-service \
+  --set image.tag=32ff1f4 --set-string model.version=3   # only render
+helm --kube-context kind-embedding -n embedding history embedding-service
+```
+
+A setting is a value when it differs between environments or between
+releases; what belongs to the service itself (probes, security context) is
+fixed in the templates.
+
+| Value | Default | Why it is a value |
+|---|---|---|
+| `image.tag` | none, required | Changes with every release. Rendering without it fails: `image.tag is required` |
+| `model.version` | none, required | The version number of the registered classifier. `make deploy` asks the registry which version `champion` points to and passes the number |
+| `image.repository` | `embedding-service` | A bare name locally, the ECR address on AWS |
+| `replicaCount` | 2 | Differs by environment |
+| `mlflow.trackingUri` | `http://mlflow:5001` | Where the registry is differs by environment |
+| `resources` | 1 CPU, 1Gi | A node type with another CPU may need other numbers |
+| `service.port` | 80 | |
+| `metrics.serviceMonitor.enabled` | `false` | The object needs the Prometheus Operator in the cluster. `make deploy` sets it to `true` when the cluster knows the kind |
+
+Tried in the local cluster:
+
+| Tried | Result |
+|---|---|
+| Install over the objects that `kubectl apply` had created | Refused: `exists and cannot be imported into the current release: invalid ownership metadata`. The old Deployment and Service were deleted first (a short outage, acceptable locally) |
+| Render against the old Deployment | `spec.selector ... field is immutable`: the chart's selector has one more label (`app.kubernetes.io/instance`), and the selector of a Deployment cannot be changed |
+| First install with `--wait` | 11 s, two pods ready |
+| `helm upgrade --set replicaCount=3`, then a plain `make deploy` | 3 pods, then 2 again: a value given on one command line is not remembered by the next upgrade |
+| Upgrade to an image tag that does not exist, `--wait --timeout 40s` | Failed after 41 s. The two old pods kept serving; one new pod stayed in `ErrImagePull` and the release in status `failed` |
+| The same with `--rollback-on-failure` | Failed after 40 s, then rolled back by Helm (`Rollback to 3`): no leftover pod, the Deployment names the old image again |
+| `kubectl scale --replicas=4`, then a `helm upgrade` | The upgrade failed: `conflict with "kubectl" with subresource "scale" ... .spec.replicas`. Helm 4 applies on the server side, where every field has an owner, and `kubectl scale` had taken the field. `--force-conflicts` takes it back. The number of pods is changed in the values, not by hand |
+
+`make deploy` therefore uses `--wait` and `--rollback-on-failure`: a deploy
+either ends with ready pods or leaves the release as it was.
+
+`k8s/mlflow-external.yaml` is not part of the chart. It describes the local
+environment (the namespace and the name of the registry on the laptop), not
+the service.
+
+### Releasing a model version
+
+A pod does not ask the registry "which version is `champion`?". The deploy
+asks, once, and gives every pod the number (`MODEL_VERSION`, from the value
+`model.version`).
+
+| With the alias read by every pod | With the number in the release |
+|---|---|
+| Moving `champion` changes nothing until a pod restarts, and then only that pod: two versions answer side by side and nothing records it | A new version changes the pod template, so it is a rollout: one pod at a time, each one ready before the next |
+| Going back means moving the alias and restarting pods by hand | `helm rollback` returns to the revision before, model version included |
+| `helm history` shows nothing about models | Every model release is a revision; `kubectl get pods -L model-version` shows what each pod serves |
+
+`make promote` still decides which version is released next: `make deploy`
+reads the alias. `make deploy MODEL_VERSION=4` releases a version whatever the
+alias says, for example a candidate in a test cluster.
+
+Measured in the local cluster, with one client sending 10 requests per second
+through the Service:
+
+| Tried | Result |
+|---|---|
+| `make deploy MODEL_VERSION=4` (version 3 was running) | 20 s. 6 of 420 requests failed (`Connection refused`). Version 3 answered until second 24, version 4 from second 14: for 10 s both did |
+| `helm rollback embedding-service --wait` | 17 s. 4 of 427 requests failed |
+| `make deploy MODEL_VERSION=99` (no such version) | The new pod exited at startup and was restarted; after the timeout Helm rolled the release back. 0 of 471 requests failed: the old pods are only removed when a new one is ready |
+
+The failed requests at the moment an old pod is removed are not solved yet;
+that is the subject of the zero-downtime step. The registry is still needed
+when a pod starts, also with a pinned number.
+
+### Metrics
+
+The service keeps counters in memory and shows them as text on `GET /metrics`,
+in the Prometheus format. It sends nothing anywhere: Prometheus fetches the
+page.
+
+| Metric | Type | Labels | Answers |
+|---|---|---|---|
+| `embedding_service_requests_total` | counter | `route`, `status` | How many requests per second, and what share fails |
+| `embedding_service_request_duration_seconds` | histogram | `route` | How long a request takes (percentiles), from arrival to answer, waiting included |
+| `embedding_service_requests_in_progress` | gauge | | How many requests are in the process right now; above 1 means a queue |
+| `embedding_service_model_info` | gauge, always 1 | `classifier_version`, `embedding_model_revision`, `catalog_run_id` | Which models this pod loaded |
+
+| Decision | Why |
+|---|---|
+| `route` is the route of the application (`/predict`), not the path of the request | Every label value is a time series. All unknown paths share the value `unmatched`: 113 different wrong paths made one series |
+| The label is not called `endpoint` | Prometheus in Kubernetes labels every target with `namespace`, `service`, `pod`, `container`, `endpoint`, `job` and `instance`. With a label of the same name the metric loses: its own label was renamed to `exported_endpoint`, and `sum by (endpoint)` showed one line, `http` |
+| `/healthz`, `/readyz` and `/metrics` are not counted | Probes and scrapes arrive every few seconds without any user; they would hide the real traffic |
+| Buckets from 5 ms to 10 s | A histogram counts requests per bucket and percentiles are estimated from the counts, so the bounds are dense where the service normally answers (10 to 100 ms) |
+| A registry per application object | Tests build several applications in one process |
+
+### Prometheus
+
+```bash
+make monitoring       # Prometheus Operator, Prometheus and kube-state-metrics, namespace "monitoring"
+make deploy           # the release now includes a ServiceMonitor
+make prometheus       # http://127.0.0.1:9090
+helm --kube-context kind-embedding -n monitoring uninstall monitoring   # remove it again
+```
+
+`make monitoring` installs the community chart `kube-prometheus-stack`, pinned
+to version 94.5.0, with the values in `k8s/monitoring-values.yaml`. The chart
+is a whole monitoring platform; Alertmanager, Grafana, the node exporter, the
+control-plane metrics and the chart's own alert rules are switched off. What
+runs: the operator, one Prometheus, kube-state-metrics, and the scraping of
+the kubelets (CPU and memory per container).
+
+The chart of the service contains a `ServiceMonitor`: "scrape `/metrics` on
+the port named `http` of the pods behind this Service, every 15 s". The
+operator turns it into the scrape configuration of Prometheus. The service
+says itself how it is scraped; nobody edits a central configuration.
+Prometheus does not call the Service address: it reads the list of pods
+behind it and asks each pod, because every pod has counters of its own.
+
+Queries used to check it (`sum by` because every pod is a series of its own):
+
+```promql
+sum by (route, status) (rate(embedding_service_requests_total[1m]))
+histogram_quantile(0.95, sum by (le, route) (rate(embedding_service_request_duration_seconds_bucket[1m])))
+(sum(rate(embedding_service_requests_total{status=~"5.."}[5m])) or vector(0))
+  / sum(rate(embedding_service_requests_total[5m]))
+max_over_time(embedding_service_requests_in_progress[1m])
+sum by (model_version) (rate(embedding_service_requests_total[1m]))
+```
+
+Measured in the local cluster (mixed traffic for 150 s: 2,258 requests, of
+them 107 with a wrong body and 113 to paths that do not exist):
+
+| What | Result |
+|---|---|
+| `make monitoring` (downloads the images) | 102 s |
+| Memory of the monitoring pods | Prometheus 178 MiB, operator 39 MiB, kube-state-metrics 20 MiB |
+| From creating the ServiceMonitor to the first scrape | about 40 s |
+| Targets | Both pods `up`, each with its own `pod` label and `model_version="3"` |
+| One scrape of one pod | 55 samples, 7 to 10 ms |
+| Request rate | 15.0 per second: `/predict` 200 10.4, `/similar` 200 3.0, `/predict` 422 0.8, `unmatched` 404 0.8 |
+| Per pod | 7.6 and 7.4 per second |
+| Share of 4xx answers | 10.5 % (220 of 2,258 sent) |
+| Duration `/predict` | mean 11 ms, p50 13 ms, p95 24 ms |
+| Duration `/similar` | mean 17 ms, p50 18 ms, p95 36 ms |
+| CPU and memory of a service pod at that rate | 0.10 cores, 526 MiB |
+| Series in Prometheus | about 14,000 in total, 110 of them from the two service pods |
+
+Found by running it:
+
+- The error ratio returned no data, not 0: no request had failed, so there was
+  no series with a 5xx status to divide. `or vector(0)` makes "no errors" a
+  zero. An alert on a query that returns nothing never fires.
+- p50 (13 ms) is above the mean (11 ms). Both are in the bucket from 10 to
+  25 ms, and a percentile is placed inside its bucket by a straight line: it
+  is an estimate, as exact as the buckets are narrow.
+- The copy of the pod label `model-version` on every series
+  (`podTargetLabels`) lets the request rate and the errors be split by model
+  version during a rollout, without a join.
+- A new pod has a new name, so its counters are new series that start at
+  zero; the series of the old pod end. `rate()` and `sum` handle this, a
+  dashboard that shows the raw counter does not.
+- `/metrics` is on the same port as the API. Whatever is put in front of the
+  service for users later must not pass that path on.
+
 ## Project layout
 
 ```
@@ -746,7 +922,15 @@ Dockerfile                     Container image of the inference service
 k8s/
   kind-cluster.yaml            The local Kubernetes cluster (kind), as a file
   mlflow-external.yaml         Namespace (with its pod security rule), and a cluster name for the MLflow server on the laptop
-  embedding-service.yaml       Deployment and Service of the inference service
+  monitoring-values.yaml       Which parts of kube-prometheus-stack run in the local cluster
+charts/embedding-service/      Helm chart of the inference service
+  Chart.yaml                   Name and version of the chart
+  values.yaml                  The settings and their defaults
+  templates/
+    _helpers.tpl               Labels shared by the templates
+    deployment.yaml            Deployment: pods, probes, resources, security context
+    service.yaml               Service: one address for the pods
+    servicemonitor.yaml        Tells Prometheus to scrape the pods (optional)
 src/embedding_service/
   config.py                    Typed access to params.yaml, local paths
   text.py                      Text preprocessing shared by batch job and service
@@ -759,11 +943,13 @@ src/embedding_service/
     embed_catalog.py           Step 2
     train_classifier.py        Step 3
     promote.py                 Step 4
+    released_version.py        Prints the version "champion" points to (used by "make deploy")
   service/
     __init__.py                Limits library thread pools before they are loaded
     app.py                     FastAPI application: startup, endpoints
     catalog.py                 Catalog vectors in memory, similarity search
-    registry.py                Loads the released classifier, checks it matches the service
+    metrics.py                 Prometheus metrics of the service
+    registry.py                Loads the classifier (pinned version or alias), checks it matches the service
     schemas.py                 Request and response bodies
 tests/                         Unit tests (no network, no model download)
 ```

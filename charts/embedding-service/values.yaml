@@ -1,0 +1,54 @@
+# The settings of the chart, with their defaults.
+#
+# A setting is here when it differs between environments (local cluster, EKS)
+# or between releases (a new image). Everything that is a property of the
+# service itself, such as its probes and its security context, is written in
+# the templates and is the same everywhere.
+
+# Number of pods.
+replicaCount: 2
+
+image:
+  # Where the image comes from. Locally a bare name (the image is copied to
+  # the nodes); on AWS the address of the ECR repository.
+  repository: embedding-service
+  # The git commit the image was built from. There is no default on purpose:
+  # a release has to say which image it runs.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+model:
+  # Version number of the registered classifier that the pods load. Like the
+  # image tag it has no default: a release names its code and its model.
+  # The pods do not read the "champion" alias; the deploy does, once
+  # ("make deploy"), and writes the answer here.
+  version: ""
+
+mlflow:
+  # Address of the model registry as a pod sees it.
+  trackingUri: http://mlflow:5001
+
+# One model call at a time on one thread uses about one core; the process
+# holds about 490 MiB (see "Resources" in the README). Requests equal limits:
+# QoS class "Guaranteed".
+resources:
+  requests:
+    cpu: "1"
+    memory: 1Gi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+service:
+  # Port of the Service. The container always listens on 8000.
+  port: 80
+
+metrics:
+  serviceMonitor:
+    # Tell Prometheus to scrape /metrics of every pod. The object is of a kind
+    # that the Prometheus Operator adds to a cluster, so it is off by default:
+    # in a cluster without the operator the release would be refused.
+    # "make deploy" switches it on when the kind exists.
+    enabled: false
+    # How often each pod is asked.
+    interval: 15s

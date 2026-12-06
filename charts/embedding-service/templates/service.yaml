@@ -1,0 +1,23 @@
+{{/*
+One stable address for all pods of the release.
+
+Pods come and go and each gets a new IP address. The Service is the address
+that stays: a virtual IP and a DNS name (the release name, inside the
+namespace). Connections to it are spread over the ready pods that carry the
+labels of the selector.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "embedding-service.labels" . | nindent 4 }}
+spec:
+  # The default type: reachable from inside the cluster only.
+  type: ClusterIP
+  selector:
+    {{- include "embedding-service.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http

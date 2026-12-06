@@ -1,0 +1,79 @@
+# Values for the kube-prometheus-stack chart in the local cluster
+# ("make monitoring").
+#
+# The chart installs the Prometheus Operator, and through it a Prometheus
+# server. The operator adds new kinds of objects to the cluster, among them
+# ServiceMonitor: "scrape the pods behind this Service". The chart of the
+# embedding service ships one, so the service says itself how it is scraped
+# and nobody edits a central Prometheus configuration.
+#
+# The full chart is a whole monitoring platform. On a laptop only the parts
+# this project uses are switched on.
+
+# Short object names: "monitoring-prometheus", "monitoring-operator".
+fullnameOverride: monitoring
+
+# Not yet: alerts are sent in step 6, dashboards are drawn in step 6.
+alertmanager:
+  enabled: false
+grafana:
+  enabled: false
+
+# The chart's own alert rules for a whole cluster (about 30 groups). The
+# project writes its own few rules in step 6.
+defaultRules:
+  create: false
+
+# One agent per node that reads the node's own CPU, memory and disk. In kind
+# every "node" is a container of the same Docker VM, so it would report the
+# same machine three times.
+nodeExporter:
+  enabled: false
+
+# Metrics of the control plane. kind binds these components to localhost, so
+# most of them could not be scraped anyway, and the API server's metrics alone
+# are tens of thousands of series.
+kubeApiServer:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
+coreDns:
+  enabled: false
+
+# Kept: the kubelet reports CPU and memory per container (cAdvisor), and
+# kube-state-metrics reports what the API server knows about objects (ready
+# replicas of a Deployment, restarts of a container). The dashboard and the
+# autoscaling steps need both.
+kubelet:
+  enabled: true
+kubeStateMetrics:
+  enabled: true
+
+prometheus:
+  prometheusSpec:
+    # By default this Prometheus only picks up ServiceMonitors that carry the
+    # label of its own Helm release. "false" means: pick up every
+    # ServiceMonitor, PodMonitor and rule in the cluster, whoever installed it.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    # How often every target is asked for its metrics, and how often rules
+    # are evaluated.
+    scrapeInterval: 15s
+    evaluationInterval: 15s
+    # Samples older than this are deleted. No volume is requested: the data
+    # lives in the pod and is lost with it, which is fine for a cluster that
+    # is itself thrown away.
+    retention: 2d
+    resources:
+      requests:
+        cpu: 200m
+        memory: 400Mi
+      limits:
+        memory: 1Gi

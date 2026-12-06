@@ -1,0 +1,10 @@
+# A Helm chart is a folder: this file (what the chart is), values.yaml (the
+# settings and their defaults) and templates/ (Kubernetes manifests with
+# placeholders for those settings).
+apiVersion: v2
+name: embedding-service
+description: The product embedding inference service
+type: application
+# Version of the chart itself. It changes when the templates or the defaults
+# change. Which image runs is not decided here but by the value image.tag.
+version: 0.1.0

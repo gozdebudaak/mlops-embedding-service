@@ -1,0 +1,34 @@
+{{- if .Values.metrics.serviceMonitor.enabled }}
+{{/*
+How Prometheus finds the pods of the release.
+
+A ServiceMonitor is not a Kubernetes built-in: the kind exists once the
+Prometheus Operator is installed ("make monitoring"). The operator reads it
+and writes the scrape configuration of Prometheus from it.
+
+It selects the Service by label, but Prometheus does not call the Service.
+It reads the list of pods behind it and asks every pod itself: a call
+through the Service would reach one pod at random, and the counters of the
+others would be missed.
+*/}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "embedding-service.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "embedding-service.selectorLabels" . | nindent 6 }}
+  endpoints:
+    # The name of the Service port, not a number.
+    - port: http
+      path: /metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+  # Copy this label of the pod onto every series scraped from it (as
+  # "model_version"), so that requests and errors can be compared by model
+  # version while two versions run side by side in a rollout.
+  podTargetLabels:
+    - model-version
+{{- end }}

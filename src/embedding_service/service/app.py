@@ -19,12 +19,14 @@ from datetime import UTC, datetime
 import anyio.to_thread
 import numpy as np
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from embedding_service.config import load_params
 from embedding_service.embedder import Embedder, set_inference_threads
 from embedding_service.service import INFERENCE_THREADS_ENV
 from embedding_service.service.catalog import Catalog, check_catalog, load_catalog
+from embedding_service.service.metrics import UNMEASURED_PATHS, ServiceMetrics
 from embedding_service.service.registry import LoadedClassifier, check_classifier, load_classifier
 from embedding_service.service.schemas import (
     CatalogInfo,
@@ -91,6 +93,7 @@ def create_app(
     catalog_loader: Callable[[str], Catalog] = load_catalog,
 ) -> FastAPI:
     """Build the application. Tests pass loaders that return fake models."""
+    metrics = ServiceMetrics()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -115,10 +118,12 @@ def create_app(
         # A failure here stops the process: no model is better than a wrong one.
         check_classifier(classifier, embedder)
         logger.info(
-            "Classifier %s version %s (alias '%s') loaded in %.1fs",
+            "Classifier %s version %s (%s) loaded in %.1fs",
             classifier.name,
             classifier.version,
-            classifier.loaded_from_alias,
+            f"alias '{classifier.loaded_from_alias}'"
+            if classifier.loaded_from_alias
+            else "pinned by number",
             time.perf_counter() - started,
         )
 
@@ -145,6 +150,11 @@ def create_app(
         app.state.inference_threads = threads
         app.state.inference_concurrency = int(limiter.total_tokens)
         app.state.started_at = datetime.now(UTC)
+        metrics.model_info.labels(
+            classifier_version=classifier.version,
+            embedding_model_revision=embedder.params.model_revision,
+            catalog_run_id=catalog.run_id,
+        ).set(1)
         app.state.ready = True
         yield
         # Runs once, after the last request, when the process is asked to stop.
@@ -154,9 +164,37 @@ def create_app(
     app = FastAPI(title="Product embedding service", lifespan=lifespan)
     app.state.ready = False
 
-    # The three endpoints below are "async def": they run on the event loop
+    # Every request to a model endpoint is counted and timed here, around the
+    # endpoint. The label is the route ("/predict"), never the raw path: a
+    # label value creates a time series, and paths that do not exist would
+    # create one each.
+    @app.middleware("http")
+    async def measure(request: Request, call_next: Callable) -> Response:
+        if request.url.path in UNMEASURED_PATHS:
+            return await call_next(request)
+        metrics.in_progress.inc()
+        started = time.perf_counter()
+        status = 500  # what the client gets when the endpoint raises
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            route = request.scope.get("route")
+            route_label = route.path if route is not None else "unmatched"
+            metrics.in_progress.dec()
+            metrics.requests.labels(route=route_label, status=str(status)).inc()
+            metrics.duration.labels(route=route_label).observe(time.perf_counter() - started)
+
+    # The four endpoints below are "async def": they run on the event loop
     # and never wait in the queue of the model endpoints, so they stay fast
     # while the service is busy.
+
+    # What Prometheus reads. The answer is plain text, one line per value.
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics_page() -> Response:
+        """Current values of the metrics, in the Prometheus text format."""
+        return Response(generate_latest(metrics.registry), media_type=CONTENT_TYPE_LATEST)
 
     # Liveness: "is the process responsive?" It must not touch the models: a
     # slow model under load would fail this check and get the pod restarted.

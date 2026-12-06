@@ -358,3 +358,51 @@ def test_startup_fails_when_catalog_was_built_with_other_settings(
     )
     with pytest.raises(RuntimeError, match="Catalog of run run-1"), TestClient(app):
         pass
+
+
+def metric_lines(client: TestClient) -> list[str]:
+    """The lines of /metrics that carry a value (no HELP and TYPE comments)."""
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    return [line for line in response.text.splitlines() if not line.startswith("#")]
+
+
+def test_metrics_count_model_requests_by_route_and_status(client: TestClient) -> None:
+    client.post("/predict", json={"name": "Slim fit jeans"})
+    client.post("/predict", json={"name": "Wool coat"})
+    client.post("/predict", json={"name": ""})  # refused by validation
+
+    lines = metric_lines(client)
+
+    assert 'embedding_service_requests_total{route="/predict",status="200"} 2.0' in lines
+    assert 'embedding_service_requests_total{route="/predict",status="422"} 1.0' in lines
+    assert 'embedding_service_request_duration_seconds_count{route="/predict"} 3.0' in lines
+    assert "embedding_service_requests_in_progress 0.0" in lines
+
+
+def test_metrics_do_not_count_probes_and_scrapes(client: TestClient) -> None:
+    client.get("/healthz")
+    client.get("/readyz")
+    client.get("/metrics")
+
+    assert not [
+        line for line in metric_lines(client) if line.startswith("embedding_service_requests_total")
+    ]
+
+
+def test_metrics_use_one_label_for_all_unknown_paths(client: TestClient) -> None:
+    client.get("/no-such-page-1")
+    client.get("/no-such-page-2")
+
+    lines = metric_lines(client)
+
+    assert 'embedding_service_requests_total{route="unmatched",status="404"} 2.0' in lines
+
+
+def test_metrics_name_the_loaded_models(client: TestClient) -> None:
+    expected = (
+        'embedding_service_model_info{catalog_run_id="run-1",'
+        'classifier_version="7",embedding_model_revision="abc123"} 1.0'
+    )
+
+    assert expected in metric_lines(client)

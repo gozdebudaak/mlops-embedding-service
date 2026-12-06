@@ -1,5 +1,5 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
-	cluster cluster-registry cluster-load deploy forward cluster-delete \
+	cluster cluster-registry cluster-load deploy forward monitoring prometheus cluster-delete \
 	lint format test check
 
 help: ## Show the available targets
@@ -42,9 +42,12 @@ parity: ## Compare vectors of the running service with the batch job's
 	uv run python -m embedding_service.parity --url http://127.0.0.1:8000
 
 # An image is tagged with the commit it was built from, so a tag names one
-# content for ever. "-dirty" is added when the working tree has changes that
-# are not committed: such an image cannot be traced back to a commit.
-IMAGE_TAG ?= $(shell git rev-parse --short HEAD)$(shell test -z "$$(git status --porcelain)" || echo -dirty)
+# content for ever. When the working tree has changes that are not committed,
+# "-dirty-" and a hash of those changes are added: such an image cannot be
+# traced back to a commit, and two different sets of changes must not share
+# a tag.
+GIT_CHANGES := $(shell test -z "$$(git status --porcelain)" || (git diff HEAD; git ls-files --others --exclude-standard -z | xargs -0 cat) | shasum | cut -c1-7)
+IMAGE_TAG ?= $(shell git rev-parse --short HEAD)$(if $(GIT_CHANGES),-dirty-$(GIT_CHANGES))
 IMAGE ?= embedding-service:$(IMAGE_TAG)
 
 image: ## Build the container image, tagged with the git commit
@@ -84,17 +87,58 @@ cluster-load: ## Copy the image to the worker nodes of the local cluster
 	kind load docker-image $(IMAGE) --name $(CLUSTER) \
 		--nodes $(CLUSTER)-worker,$(CLUSTER)-worker2
 
-# "apply" sends the desired state (k8s/embedding-service.yaml) to the cluster;
-# "rollout status" waits until the cluster reports that it has reached it.
-deploy: ## Run the inference service in the local cluster
-	$(KUBECTL) apply -f k8s/embedding-service.yaml
-	$(KUBECTL) -n embedding rollout status deployment/embedding-service --timeout=180s
+# A Helm release: the chart rendered with a set of values, installed under a
+# name. "upgrade --install" creates the release or changes it, so the same
+# command serves the first deploy and every later one. The image tag is the
+# one value that is always passed in: "make deploy IMAGE_TAG=32ff1f4" deploys
+# the image of that commit, which must be on the nodes ("make cluster-load").
+# "--wait" returns when the new pods are ready, or fails after the timeout;
+# "--rollback-on-failure" then puts the release back to its last good
+# revision instead of leaving it half changed.
+#
+# The model version is the second value that is always passed in. Unless one
+# is given ("make deploy MODEL_VERSION=3"), the registry is asked once, here,
+# which version "champion" points to; the pods get the number.
+#
+# The ServiceMonitor (how Prometheus finds the pods) is part of the release
+# when the cluster knows that kind of object, that is after "make monitoring".
+RELEASE ?= embedding-service
+CHART = charts/embedding-service
+HELM = helm --kube-context kind-$(CLUSTER) --namespace embedding
+MODEL_VERSION ?= $(shell uv run python -m embedding_service.pipeline.released_version)
+SERVICE_MONITOR ?= $(shell $(KUBECTL) get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1 && echo true || echo false)
+
+deploy: ## Install or upgrade the Helm release of the service in the local cluster
+	$(HELM) upgrade --install $(RELEASE) $(CHART) \
+		--set image.tag=$(IMAGE_TAG) \
+		--set-string model.version=$(MODEL_VERSION) \
+		--set metrics.serviceMonitor.enabled=$(SERVICE_MONITOR) \
+		--wait --timeout 3m --rollback-on-failure
 
 # The Service has an address inside the cluster only. This opens a tunnel
 # from the laptop to it through the API server: good for a look, not a way to
 # serve or to load-test.
 forward: ## Reach the service in the cluster on http://127.0.0.1:8000
 	$(KUBECTL) -n embedding port-forward service/embedding-service 8000:80
+
+# Prometheus for the local cluster, from the community chart
+# "kube-prometheus-stack" with most of its parts switched off
+# (k8s/monitoring-values.yaml). The chart version is pinned: the same command
+# installs the same thing next month. It lives in a namespace of its own, so
+# removing it ("helm uninstall monitoring -n monitoring") touches nothing of
+# the service.
+MONITORING_CHART_VERSION ?= 94.5.0
+
+monitoring: ## Install Prometheus in the local cluster (namespace "monitoring")
+	helm --kube-context kind-$(CLUSTER) upgrade --install monitoring kube-prometheus-stack \
+		--repo https://prometheus-community.github.io/helm-charts \
+		--version $(MONITORING_CHART_VERSION) \
+		--namespace monitoring --create-namespace \
+		--values k8s/monitoring-values.yaml \
+		--wait --timeout 5m
+
+prometheus: ## Reach Prometheus in the cluster on http://127.0.0.1:9090
+	$(KUBECTL) -n monitoring port-forward service/monitoring-prometheus 9090:9090
 
 cluster-delete: ## Delete the local cluster and everything in it
 	kind delete cluster --name $(CLUSTER)
@@ -112,3 +156,5 @@ check: ## Everything that must pass before a push
 	uv run ruff check .
 	uv run ruff format --check .
 	uv run pytest
+	helm lint $(CHART) --set image.tag=lint --set-string model.version=1 \
+		--set metrics.serviceMonitor.enabled=true --quiet
