@@ -44,9 +44,11 @@ product catalog -> batch embedding job -+
 | Git | Version control | 2.54 |
 | make | Short names for the commands below | any |
 | Docker | Building and running the container image | 29.8 |
+| [kind](https://kind.sigs.k8s.io/) | Local Kubernetes cluster (`brew install kind`) | 0.33 |
+| kubectl | Talking to the cluster (comes with Docker Desktop) | 1.36 |
 
-Later stages also need a local Kubernetes cluster, kubectl, Helm, Terraform
-and the AWS CLI; they are listed here when they are first used.
+Later stages also need Helm, Terraform and the AWS CLI; they are listed here
+when they are first used.
 
 ## Setup
 
@@ -61,10 +63,15 @@ uv sync
 ## Offline pipeline
 
 ```bash
-make pipeline   # data -> embed -> train
+make mlflow-ui  # terminal 1: the MLflow server, http://127.0.0.1:5001
+make pipeline   # terminal 2: data -> embed -> train
 make promote    # release the new model version
-make mlflow-ui  # browse runs and the registry on http://127.0.0.1:5001
 ```
+
+The pipeline and the service talk to the MLflow server and never open its
+files directly, so the server has to be running. It keeps the run records in
+`mlflow.db` and the artifacts in `mlartifacts/`; see
+[Artifacts over the network](#artifacts-over-the-network).
 
 | Step | Command | What it does | Output |
 | --- | --- | --- | --- |
@@ -112,8 +119,9 @@ uv run python -m embedding_service.pipeline.promote --version 1   # roll back to
 
 Work in progress (stage 2). At startup the service loads the embedding model,
 the classifier version that the `champion` alias points to and the catalog
-vectors that classifier was trained on, then answers requests from memory. It needs the local MLflow registry (`mlflow.db`,
-`mlruns/`), so run `make pipeline` and `make promote` first.
+vectors that classifier was trained on, then answers requests from memory. It needs the MLflow server
+(`make mlflow-ui`) and a released model version, so run `make pipeline` and
+`make promote` first.
 
 ```bash
 make serve   # http://127.0.0.1:8000, interactive API docs on /docs
@@ -305,8 +313,13 @@ an MLflow server (`MLFLOW_TRACKING_URI=http://127.0.0.1:5001`) and running
 ## Container image
 
 ```bash
-make image    # docker build -t embedding-service:dev .
+make image    # docker build -t embedding-service:<git commit> .
 ```
+
+The tag is the short hash of the commit the image was built from, with
+`-dirty` added when the working tree has uncommitted changes
+(`embedding-service:d534a73-dirty`). A tag then names one content and is never
+reused; see [Image tags](#image-tags).
 
 The image holds Python, the run-time dependencies, the embedding model and the
 service code. It is built in two stages: the build stage has `uv` and does the
@@ -370,7 +383,7 @@ The container needs two things from outside:
 | Need | How it gets it locally | In a cluster (later stages) |
 | --- | --- | --- |
 | The address of the registry | `MLFLOW_TRACKING_URI=http://host.docker.internal:5001` | The address of the MLflow service |
-| The artifacts the registry points to | `mlruns/` mounted read-only at the same path as on the laptop | Object storage (S3) |
+| The artifacts the registry points to | At first: `mlruns/` mounted read-only at the same path as on the laptop. Since stage 3: from the MLflow server over HTTP, no mount | Object storage (S3) |
 
 Both were found by starting the container and reading the error:
 
@@ -424,12 +437,316 @@ capacity of a pod is measured on the cluster in stage 3.
 With `--read-only` the container fails at startup, because loading the catalog
 needs a temporary folder; with `--read-only --tmpfs /tmp` it works.
 
+## Local Kubernetes cluster
+
+Stage 3 runs the image on Kubernetes. The cluster is local and made with
+[kind](https://kind.sigs.k8s.io/), which runs every node as a Docker
+container.
+
+```bash
+make cluster          # create the cluster described in k8s/kind-cluster.yaml
+make cluster-delete   # delete it and everything in it
+```
+
+| Decision | Why |
+| --- | --- |
+| The cluster is a file (`k8s/kind-cluster.yaml`) | It can be deleted and rebuilt with one command, and everyone gets the same cluster. |
+| A cluster of its own, not the one built into Docker Desktop | That cluster is shared with other projects. Operators and cluster-wide resources installed for this project stay out of it. |
+| One control-plane node, two workers | The shape of a managed cluster such as EKS. Pods run on the workers only, so spreading pods over nodes and draining a node can be tried. |
+| Every command names its context (`kind-embedding`) | A command can never go to another cluster that kubectl happens to point at. |
+| The node image is pinned by digest | The Kubernetes version (1.37.0) stays the same when kind is upgraded. |
+
+Measured on the laptop (kind 0.33.0, containerd 2.3.4 on the nodes):
+
+| What | Result |
+| --- | --- |
+| `make cluster`, node image already downloaded | 34 to 36 s until all three nodes are Ready |
+| `make cluster` the first time (downloads the node image) | about 2 minutes |
+| Memory of an idle cluster | control plane 750 to 920 MiB, each worker 160 to 200 MiB, about 1.1 GB in total |
+
+`kind create cluster --wait` waits for the control plane only; the workers are
+`NotReady` for a few more seconds. `make cluster` therefore waits until every
+node is Ready.
+
+`kind create cluster` makes `kind-embedding` the current kubectl context.
+To go back to another cluster: `kubectl config use-context <name>`.
+
+An image built on the laptop is not in the cluster. Each node has its own
+container runtime (containerd) and its own image store, and a pod can only
+start from an image that is on its node or that the node can pull from a
+registry. A pod started from an image that is only on the laptop stays in
+`ImagePullBackOff`: the node reads the name `embedding-service:<tag>` as
+`docker.io/library/embedding-service:<tag>`, and that repository does not
+exist.
+
+There is no registry yet, so the image is copied to the worker nodes:
+
+```bash
+make image          # build, tagged with the git commit
+make cluster-load   # copy that image to both worker nodes
+```
+
+| What | Result |
+| --- | --- |
+| Loading the image to one node, first time | 20 to 21 s |
+| Loading a new tag when the node already has the layers | 14 s for both workers |
+
+A deleted and rebuilt cluster has empty nodes: the image has to be loaded
+again.
+
+### Image tags
+
+A tag is a name that can be moved to other content; a digest is the hash of
+the content and cannot. Kubernetes compares names: with the default pull
+policy (`IfNotPresent`) a node that already has an image under a name never
+looks for a newer one.
+
+Tried on the cluster with one tag (`embedding-service:demo`) built twice and
+loaded to one worker each:
+
+| Pod on | Image in the pod spec | Digest the pod runs |
+| --- | --- | --- |
+| `embedding-worker` | `embedding-service:demo` | `sha256:4791a686...` |
+| `embedding-worker2` | `embedding-service:demo` | `sha256:22aaf22c...` |
+
+Two pods of the "same" image ran different content, and nothing in Kubernetes
+showed it except the digest. With a reused tag a rollout does not start either
+(the pod spec has not changed), and there is nothing to roll back to. So every
+build gets its own tag, the commit hash, and a tag is never built twice from
+different content.
+
+| Pull policy | Behaviour | Here |
+| --- | --- | --- |
+| `IfNotPresent` (default for every tag except `latest`) | Use the image on the node; pull only if it is missing | Works with a loaded image |
+| `Always` (default for `latest` and for no tag) | Ask the registry at every pod start | `ImagePullBackOff`, even with the image on the node: there is no registry |
+
+The image holds the code, the dependencies and the embedding model, so its tag
+versions all three. The classifier is versioned separately, in the model
+registry.
+
+### Reaching the model registry from a pod
+
+The registry is the MLflow server on the laptop, outside the cluster. Pods
+call it by a name that belongs to the cluster, `http://mlflow:5001`:
+
+```bash
+make cluster-registry   # namespace "embedding" and the Service "mlflow"
+```
+
+`make cluster` runs this too. The Service
+([k8s/mlflow-external.yaml](k8s/mlflow-external.yaml)) has the type
+`ExternalName`: the cluster DNS answers the name `mlflow` with
+`host.docker.internal`, the name Docker Desktop gives the laptop. If the
+registry moves, only that file changes; the pods keep calling `mlflow`.
+
+| Tried from a pod in the namespace `embedding` | Result |
+| --- | --- |
+| Resolve `host.docker.internal` | `192.168.65.254` |
+| Resolve `mlflow` and `mlflow.embedding.svc.cluster.local` | the same address |
+| Service without `MLFLOW_TRACKING_URI` | exit code 3: no registry address |
+| `MLFLOW_TRACKING_URI=http://mlflow:5001`, server does not allow the host name `mlflow` | exit code 3: `403 Invalid Host header` |
+| The same, server started with `mlflow:*` in `--allowed-hosts` | the registry answers; startup then fails with `No such artifact` |
+
+The last row is as far as a pod got with artifacts recorded as a path on the
+laptop: a pod has no such path. `docker run` hid this with a mount of
+`mlruns/`.
+
+The MLflow server has to be started with `make mlflow-ui` from this version
+on, so that it accepts the host name `mlflow`.
+
+### Artifacts over the network
+
+A run records where its artifacts are, and that address is fixed when the
+run is written. The first runs of this project recorded a path on the laptop
+(`/Users/.../mlruns/1/...`), because the pipeline wrote the files itself.
+Such an address means nothing on another machine.
+
+Now the pipeline and the service only talk to the MLflow server
+(`DEFAULT_TRACKING_URI` in `tracking.py`). The server stores the artifacts
+and hands them out over HTTP, and a run records an address relative to the
+server:
+
+| Model version | Recorded artifact address | Loadable from a pod |
+| --- | --- | --- |
+| 1 and 2 | `/Users/.../mlruns/1/models/m-.../artifacts` | no |
+| 3 | `mlflow-artifacts:/2/models/m-.../artifacts` | yes |
+
+A pod that knows `http://mlflow:5001` therefore needs nothing else: no
+mounted folder, no credentials for a storage system. Tried on a copy of the
+registry: the pod loaded classifier version 3 and its catalog (31 MB) and was
+ready; `make run-image` works without the `mlruns/` mount.
+
+The trade-off: every artifact download goes through the MLflow server, so the
+server has to be up when a pod starts. The alternative is object storage (S3)
+that pods read directly, which needs credentials in every pod; that is
+stage 4.
+
+**If the pipeline was run before this change.** The address of an
+experiment's artifacts cannot be changed afterwards, so the old experiment is
+renamed and the pipeline creates a new one through the server:
+
+```bash
+make mlflow-ui    # restart the server, it now stores the artifacts
+MLFLOW_TRACKING_URI=http://127.0.0.1:5001 uv run mlflow experiments rename --experiment-id 1 --new-name product-embeddings-local-artifacts
+make pipeline     # registers a new model version
+make promote
+```
+
+### Deployment and Service
+
+```bash
+make deploy     # apply k8s/embedding-service.yaml, wait for the rollout
+make forward    # tunnel from http://127.0.0.1:8000 to the Service (for a look)
+```
+
+`k8s/embedding-service.yaml` holds two objects:
+
+| Object | What it is for |
+|---|---|
+| Deployment | "Two copies of this pod template." It creates a ReplicaSet, which keeps that number of pods alive. A change of the template is a rollout |
+| Service (`ClusterIP`) | One address that stays (`embedding-service`, port 80) for pods whose addresses change. Connections are spread over the pods that carry the label of its selector |
+
+Nothing names a pod. Deployment, ReplicaSet and Service find their pods by the
+label `app.kubernetes.io/name: embedding-service`.
+
+Measured with a client pod that sends `/predict` to the Service every 0.1 s,
+with a new connection per request:
+
+| Event | Result |
+|---|---|
+| Two pods that are up | 85 of 85 requests answered |
+| A pod is deleted | The replacement pod exists in the same second |
+| A pod is deleted, client keeps calling | 38 of 262 requests failed (`Connection refused`), for about 7 s |
+| Scaled from 2 to 3 pods | 26 of 255 requests failed (`Connection refused`), for about 7 s |
+| Scaled from 3 to 2 pods | 0 of 168 requests failed (one run) |
+
+The failures have one cause. The Deployment reported `2/2` ready and "rolled
+out" one second after it was created, and a new pod was put behind the Service
+at the age of one second, while the service needs about 8 s to load its model
+before it listens. Without a readiness probe Kubernetes takes "the process is
+running" for "the pod can take requests". More pods made the service less
+available for those seconds, which is the opposite of what scaling out is for.
+
+### Probes
+
+The container answers three questions of the kubelet:
+
+| Probe | Question | Asks | If the answer is no |
+|---|---|---|---|
+| Startup | Have you finished starting? | `/readyz` every 2 s, up to 30 times (60 s; a start takes about 8 s) | The other probes wait. After 60 s the container is restarted |
+| Readiness | Can you take requests now? | `/readyz` every 5 s, 2 failures | The pod is taken out of the Service. No restart |
+| Liveness | Can the process still answer at all? | `/healthz` every 10 s, 3 failures | The container is restarted |
+
+The liveness probe asks `/healthz`, which checks nothing outside the process.
+A restart cannot repair a registry that is down; a liveness probe that
+depends on it would restart every pod at the same time.
+
+Measured with the same client as above:
+
+| Event | Without probes | With probes |
+|---|---|---|
+| `rollout status` reports success | after 1 s, before any pod listens | after 20 s, both pods serving |
+| Scaled from 2 to 3 pods | 26 of 255 requests failed | 0 of 252 failed; the new pod showed `0/1` for about 8 s and was not behind the Service |
+| A pod that cannot reach the registry | `Running 1/1` for 4 min 16 s with its port closed | `0/1` from the start; killed after 60 s ("failed startup probe") and restarted |
+| The process of one pod is frozen (`SIGSTOP`) | not measured; nothing would notice | out of the Service after 8 to 12 s (4 requests timed out before that); restarted after 66 s; ready again after 72 s |
+| Scaled from 3 to 2 pods | 0 of 168 failed | 0 of 305 failed (three runs) |
+| Rolling update | not measured | 5 of 421 and 6 of 381 requests failed (`Connection refused`) |
+
+Still open: the failures during a rolling update. They come at the two moments
+at which an old pod is stopped, not when a new one starts. Probes cover the
+start of a pod; its stop is a subject of its own (rollout, later in this
+stage).
+
+The restart of the frozen pod took 66 s: 30 s until the third liveness failure,
+then the default grace period of 30 s, because a frozen process cannot react
+to `SIGTERM`.
+
+### Resources
+
+| | Request | Limit | Why |
+|---|---|---|---|
+| CPU | 1 | 1 | The service runs one model call at a time on one thread (see [Concurrency and capacity](#concurrency-and-capacity)) |
+| Memory | 1Gi | 1Gi | The process holds about 490 MiB; see the measurements below |
+
+A request is what the scheduler reserves on a node; a pod that asks for more
+than any node has left stays `Pending` (tried with a request of 13 CPUs on
+nodes of 12: `0/3 nodes are available: ... 2 Insufficient cpu`). A limit is
+what the kernel enforces. Requests equal limits, so the pod is in the QoS
+class `Guaranteed` and is the last to be evicted when a node runs short of
+memory. Without any requests it was `BestEffort`, the first.
+
+The memory limit was chosen by running the service with different limits and
+calling it one request at a time from another pod:
+
+| Memory limit | Result | `/predict`, short text (median) | `/similar`, long text (median) |
+|---|---|---|---|
+| 440Mi, 480Mi | `OOMKilled` (exit code 137) at startup, then `CrashLoopBackOff` | | |
+| 520Mi | Starts, `1/1`, 0 restarts, hit its limit 490 times | 9751 ms | 12101 ms |
+| 640Mi | Starts, hit its limit 193 times | 9 ms (p95 75 ms) | 247 ms |
+| 768Mi | Never at its limit | 9 ms (p95 15 ms) | 84 ms |
+| 1024Mi | Never at its limit | 8 ms (p95 15 ms) | 86 ms |
+| none | | 9 ms (p95 13 ms) | 87 ms |
+
+A memory limit that is too low does not only show as `OOMKilled`. Just above
+the size of the process the pod is not killed: the kernel keeps taking away
+the cached pages of the files the process runs from (the Python libraries)
+and reads them again from disk. The pod stays "ready", is never restarted,
+and is a thousand times slower. 768Mi is the lowest limit without that
+pressure; 1Gi leaves about 30% above it.
+
+The CPU limit cost nothing in this measurement (one request at a time): 4 to 5
+of about 450 periods were throttled, 3 ms in total, and the latency equals
+that of a pod without limits. Whether that holds with clients waiting in the
+queue is for the load test.
+
+Local cluster only: each kind node reports the CPUs and memory of the whole
+Docker VM (12 CPUs, 7.9 GiB), so three nodes promise three times what exists.
+The scheduler works on those numbers; they say nothing about what fits on the
+laptop.
+
+### Security context
+
+What the process may do if someone gets to run code in it (a vulnerable
+library, a poisoned model file). Read inside a running pod, before and after:
+
+| | Before | After | Setting |
+|---|---|---|---|
+| User | 10001, because the image says so | 10001, and the cluster refuses anything else | `runAsNonRoot`, `runAsUser` |
+| Capabilities it could gain (`CapBnd`) | `00000000a80425fb` | `0000000000000000` | `capabilities.drop: ["ALL"]` |
+| May gain rights through a setuid program (`NoNewPrivs`) | yes (0) | no (1) | `allowPrivilegeEscalation: false` |
+| System call filter (`Seccomp`) | none (0) | the runtime's default filter (2) | `seccompProfile: RuntimeDefault` |
+| Root filesystem | mounted read-write | mounted read-only | `readOnlyRootFilesystem: true` |
+| Token for the Kubernetes API | mounted in the pod | not there | `automountServiceAccountToken: false` |
+
+With a read-only root filesystem and nothing else the service did not start:
+`No usable temporary directory found in ['/tmp', ...]` (MLflow downloads the
+classifier and the catalog into a temporary folder). `/tmp` is therefore an
+`emptyDir` volume with a size limit, the one place the process can write to.
+Latency is unchanged (`/predict` 9 ms, `/similar` 78 ms, medians).
+
+The namespace enforces this for every pod, through the label
+`pod-security.kubernetes.io/enforce: restricted` (Pod Security Admission):
+
+| Tried | Result |
+|---|---|
+| `kubectl run` of a pod without a security context | Refused by the API server: `violates PodSecurity "restricted:latest"`, with the list of missing settings |
+| A Deployment without a security context | Accepted with a warning; its ReplicaSet cannot create a pod (`FailedCreate`), the Deployment stays at `0/1` |
+| The Deployment of this repository | Rolled out |
+
+A Deployment that breaks the rule is not refused itself: only its pods are.
+It shows as a Deployment that never becomes ready, and the reason is in the
+events of the ReplicaSet.
+
 ## Project layout
 
 ```
 params.yaml                    All pipeline parameters
 Dockerfile                     Container image of the inference service
 .dockerignore                  What may be sent to the Docker build
+k8s/
+  kind-cluster.yaml            The local Kubernetes cluster (kind), as a file
+  mlflow-external.yaml         Namespace (with its pod security rule), and a cluster name for the MLflow server on the laptop
+  embedding-service.yaml       Deployment and Service of the inference service
 src/embedding_service/
   config.py                    Typed access to params.yaml, local paths
   text.py                      Text preprocessing shared by batch job and service

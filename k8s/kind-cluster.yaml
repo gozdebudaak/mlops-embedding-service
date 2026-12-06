@@ -1,0 +1,22 @@
+# The local Kubernetes cluster of this project, described as a file.
+# "make cluster" creates it and "make cluster-delete" removes it, so the
+# cluster can be thrown away and rebuilt at any time.
+#
+# kind runs every node as a Docker container. Each node has its own container
+# runtime (containerd) with its own image store: an image built on the laptop
+# is not on a node until it is loaded or pulled there.
+#
+# One control-plane node and two workers, the shape of a managed cluster such
+# as EKS: the control plane decides, the workers run the pods.
+#
+# The node image is pinned by digest, so the Kubernetes version (1.37.0) does
+# not change when kind is upgraded.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    image: &node kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+  - role: worker
+    image: *node
+  - role: worker
+    image: *node

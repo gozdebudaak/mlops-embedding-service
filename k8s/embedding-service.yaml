@@ -1,0 +1,154 @@
+# The inference service in the cluster: how many copies run (Deployment) and
+# one stable address for all of them (Service).
+#
+# The Deployment does not start pods itself. It creates a ReplicaSet, and the
+# ReplicaSet keeps "replicas" pods alive: a pod that is deleted or whose node
+# is lost is replaced. A change of the pod template (a new image, a new
+# variable) makes the Deployment create a second ReplicaSet and move the pods
+# over step by step: that is a rollout.
+#
+# Nothing here names a pod. Deployment, ReplicaSet and Service all find
+# "their" pods by label, so the labels below are what holds this file
+# together.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: embedding-service
+  namespace: embedding
+  labels:
+    app.kubernetes.io/name: embedding-service
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: embedding-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: embedding-service
+    spec:
+      # The service never calls the Kubernetes API, so it gets no token for
+      # it. By default every pod has one mounted.
+      automountServiceAccountToken: false
+      # What the process may do if someone gets to run code in it. The image
+      # already runs as user 10001; this makes the cluster refuse to start it
+      # in any other way, whatever a later image says.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        # The container runtime's default list of allowed system calls.
+        # Without this line a pod runs with no filter at all.
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: service
+          securityContext:
+            # A program in the container cannot gain more rights than the
+            # process that starts it (no setuid).
+            allowPrivilegeEscalation: false
+            # Linux capabilities are parts of root's power (bind a low port,
+            # change file owners, ...). The service needs none.
+            capabilities:
+              drop: ["ALL"]
+            # The files of the image cannot be changed or added to at run
+            # time, not even where file permissions would allow it.
+            readOnlyRootFilesystem: true
+          # The one place the service writes to: MLflow downloads the
+          # classifier and the catalog into a temporary folder at startup.
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          # A tag that names one content (see "Image tags" in the README).
+          # The default pull policy for such a tag is IfNotPresent: the node
+          # uses the image that "make cluster-load" copied to it.
+          image: embedding-service:d534a73-dirty
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            # The Service "mlflow" of k8s/mlflow-external.yaml.
+            - name: MLFLOW_TRACKING_URI
+              value: http://mlflow:5001
+          # Requests are what the scheduler reserves on a node for this pod.
+          # Limits are what the kernel enforces: above the CPU limit the
+          # container is paused until the next 100 ms period, above the
+          # memory limit it is killed.
+          #
+          # CPU: the service runs one model call at a time on one thread, so
+          # a busy pod uses about one core.
+          # Memory: the process holds about 490 MiB; the limit leaves room
+          # for the files it reads (see "Resources" in the README for what
+          # happens with less).
+          #
+          # Requests equal limits, which puts the pod in the QoS class
+          # "Guaranteed": the last to be evicted when a node runs short.
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          # Three questions the kubelet asks the container over HTTP. Without
+          # them "the process runs" counts as "ready" and as "healthy".
+          #
+          # Startup: "have you finished starting?" Asked every 2 s, up to 30
+          # times. The service needs about 8 s (it loads two models and the
+          # catalog); 60 s leaves room for a busy node. The other two probes
+          # wait until this one has passed. If it never passes, the container
+          # is restarted.
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          # Readiness: "can you take requests now?" While the answer is no,
+          # the pod is not behind the Service. The container is not restarted.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          # Liveness: "is the process still able to answer at all?" After
+          # three failures in a row (30 s) the container is restarted. It asks
+          # /healthz, which checks nothing outside the process: a restart
+          # cannot repair a registry that is down, it would only add restarts.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+      volumes:
+        # An empty folder on the node's disk that lives as long as the pod.
+        # A pod that writes more than the limit is evicted.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+# Pods come and go and each gets a new IP address. The Service is the address
+# that stays: a virtual IP and a DNS name ("embedding-service" inside the
+# namespace). Connections to it are spread over the pods that carry the
+# label of the selector.
+#
+# ClusterIP is the default type: reachable from inside the cluster only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: embedding-service
+  namespace: embedding
+  labels:
+    app.kubernetes.io/name: embedding-service
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: embedding-service
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

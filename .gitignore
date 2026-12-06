@@ -9,6 +9,7 @@ __pycache__/
 data/
 artifacts/
 mlruns/
+mlartifacts/
 mlflow.db
 
 # Secrets and local settings

@@ -6,9 +6,12 @@ import os
 
 import mlflow
 
-# A local SQLite file is enough for one machine and supports the model
-# registry. Point MLFLOW_TRACKING_URI at a tracking server to share runs.
-DEFAULT_TRACKING_URI = "sqlite:///mlflow.db"
+# Everything talks to the MLflow server ("make mlflow-ui"), nothing opens its
+# database or its artifact folder directly. The server then is the one place
+# that knows where runs and artifacts are stored, and a client on another
+# machine (a pod) reaches both over HTTP. Set MLFLOW_TRACKING_URI where the
+# server has another address.
+DEFAULT_TRACKING_URI = "http://127.0.0.1:5001"
 
 # Aliases are movable pointers to a model version. Training sets "candidate";
 # promotion moves "champion", which is the version the service loads.

@@ -1,0 +1,29 @@
+# The model registry (the MLflow server) is not in the cluster: it runs on the
+# laptop ("make mlflow-ui"). This file gives it a name inside the cluster.
+#
+# Pods call the registry as "http://mlflow:5001". The Service below answers
+# that name with the DNS name of the laptop as Docker Desktop publishes it to
+# containers. If the registry moves (into the cluster, to another host), only
+# this file changes; the pods keep calling "mlflow".
+#
+# Local environment only. The MLflow server must allow the host name "mlflow"
+# (see --allowed-hosts in the Makefile).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: embedding
+  labels:
+    # Pod Security Admission, a part of the API server: a pod that does not
+    # meet the "restricted" standard (non-root, no privilege escalation, no
+    # capabilities, a seccomp profile) is refused in this namespace. The
+    # security context of a pod is then not left to whoever writes it.
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow
+  namespace: embedding
+spec:
+  type: ExternalName
+  externalName: host.docker.internal
