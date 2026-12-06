@@ -76,6 +76,10 @@ spec:
             # a revision number and a way back.
             - name: MODEL_VERSION
               value: {{ .Values.model.version | quote }}
+            # How many requests the pod takes in before it answers "busy"
+            # (503) instead of letting them wait.
+            - name: INFERENCE_QUEUE_LIMIT
+              value: {{ .Values.inference.queueLimit | quote }}
           # Requests are what the scheduler reserves on a node for this pod.
           # Limits are what the kernel enforces: above the CPU limit the
           # container is paused until the next 100 ms period, above the

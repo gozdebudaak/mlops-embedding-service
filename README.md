@@ -209,6 +209,7 @@ scales by adding pods. Both values can be changed without a rebuild:
 | --- | --- | --- |
 | `INFERENCE_THREADS` | 1 | CPU threads one request may use, in torch, numpy and scikit-learn (see [Running the container](#running-the-container)) |
 | `INFERENCE_CONCURRENCY` | 1 | Requests that may run in the models at the same time; the others wait |
+| `INFERENCE_QUEUE_LIMIT` | 10 | Requests a process takes in at the same time: the ones in the models and the ones waiting. One more is refused at once with 503 (see [Load shedding](#load-shedding)) |
 
 `/healthz`, `/readyz` and `/info` do not wait in that queue. With 64 clients
 keeping the service busy, `/healthz` answered in 1 ms; when it shared the
@@ -772,6 +773,7 @@ fixed in the templates.
 | `replicaCount` | 2 | Differs by environment |
 | `mlflow.trackingUri` | `http://mlflow:5001` | Where the registry is differs by environment |
 | `resources` | 1 CPU, 1Gi | A node type with another CPU may need other numbers |
+| `inference.queueLimit` | 10 | How many requests a pod takes in before it answers "busy". It depends on how fast a CPU of the environment is and is measured with the overload test (see "Load shedding") |
 | `service.port` | 80 | |
 | `metrics.serviceMonitor.enabled` | `false` | The object needs the Prometheus Operator in the cluster. `make deploy` sets it to `true` when the cluster knows the kind |
 | `metrics.prometheusRule.enabled` | `false` | The alert rules; the same reason and the same switch |
@@ -990,8 +992,8 @@ for that long. `for` keeps a short spike from waking anyone.
 
 | Alert | Fires when | For | Severity |
 |---|---|---|---|
-| `EmbeddingServiceErrors` | More than 1 % of the answers of the last 5 min are 5xx | 5 min | critical |
-| `EmbeddingServiceSlow` | p95 of the model routes over 5 min is above 0.5 s | 5 min | critical |
+| `EmbeddingServiceErrors` | More than 1 % of the answers of the last 5 min are 5xx. A request refused as "busy" (503) is one of them | 5 min | critical |
+| `EmbeddingServiceSlow` | p95 of the model routes over 5 min is above 0.25 s | 5 min | critical |
 | `EmbeddingServiceQueueing` | A pod had more than 4 requests in progress on average over 5 min | 5 min | warning |
 | `EmbeddingServiceDown` | Prometheus can scrape no pod of the service (`absent(up == 1)`) | 2 min | critical |
 | `EmbeddingServicePodsUnavailable` | The Deployment has pods that are not ready | 10 min | warning |
@@ -1005,7 +1007,7 @@ for that long. `for` keeps a short spike from waking anyone.
 | `EmbeddingServiceDown` uses `absent()` | A pod that is gone leaves no series. A query on its metrics returns nothing, and an alert on nothing never fires |
 | The mixed-versions alert | The model version is part of the release (see "Releasing a model version"); two versions for longer than a rollout takes means one stopped half-way |
 | Each alert names the dashboard panels to look at | The person who gets it at night should not have to search |
-| The thresholds are fixed in the template | They are a starting point (normal p95 is about 40 ms). They belong to an agreed service level once there is one |
+| The thresholds are fixed in the template | 1 % of errors and 0.25 s are the service level objectives of the service (see "Service level objectives"); the load test checks the same two numbers. In the overload trial below the threshold for slowness was still 0.5 s |
 | No Alertmanager in the local cluster | Prometheus decides that an alert fires; sending it to a person (grouping, silencing, a pager or a chat channel) is Alertmanager's job and needs a receiver. Locally the alerts are read in Prometheus under `/alerts` |
 
 Tried in the local cluster: 120 callers at once for 8 minutes, far more than
@@ -1038,6 +1040,315 @@ Found by running it:
   were answered. Overload shows as waiting, not as errors, as long as callers
   are patient.
 
+### Load test
+
+Before the number of pods is left to an autoscaler, three things have to be
+known: how many requests one pod can answer, what a caller sees shortly before
+that point, and what happens beyond it. A load test answers them with numbers.
+
+```bash
+make loadtest                        # 20 requests per second for 1 minute, to /predict
+make loadtest RATE=40 DURATION=3m
+make loadtest RATE=40 ENDPOINT=/similar
+make loadtest RATE=60 TEXTS=names    # product names only, no descriptions
+```
+
+The test is [k6](https://k6.io/) running as a Job in the cluster, in a
+namespace of its own (`loadtest`). Nothing is installed on the laptop; the
+nodes pull the image `grafana/k6:2.4.0`.
+
+| Decision | Why |
+|---|---|
+| The generator runs in the cluster and calls the Service by name | That is the path another service would take. A tunnel from the laptop (`make forward`) would measure the tunnel |
+| The rate of requests is set, not the number of callers (an "open" model, k6 executor `constant-arrival-rate`) | Shoppers do not wait for each other. With a fixed number of callers that each wait for their answer (a "closed" model, as in the trial under "Alerts"), a slow service is sent fewer requests: 120 callers got 133 answers per second and no errors from a service that was far over its limit |
+| A caller gives up after 5 s | Without a timeout an overloaded service has no failed requests, only slower and slower ones |
+| The report shows percentiles, not the average | At 55 requests per second the median was 15 ms and the p95 139 ms. The average (30 ms) describes neither |
+| The texts are a name and a description, as in the catalog | The cost of a request is the length of its text (see the last row of the table below) |
+| The script (`loadtest/constant-rate.js`) and the settings of a run are ConfigMaps, the Job is a file | The test is versioned with the service, and a result can be repeated |
+| The generator has no CPU limit | A throttled generator sends late and reports its own delay as the delay of the service |
+| The k6 version is pinned and its usage report switched off | Numbers of two days are comparable only if the same tool made them; the test sends nothing outside the cluster |
+
+Measured: `/predict`, one minute per rate, pods with 1 CPU and 1 GiB. All on
+one laptop (generator, pods and Prometheus share the same 12 cores), so the
+numbers show the shape, not what a server would reach.
+
+One pod:
+
+| Requests per second sent | Failed | p50 | p95 | CPU used (about) | Requests in progress, highest value scraped |
+|---|---|---|---|---|---|
+| 10 | 0 % | 18 ms | 24 ms | 0.2 cores | 1 |
+| 20 | 0 % | 15 ms | 19 ms | 0.3 | 1 |
+| 40 | 0 % | 14 ms | 20 ms | 0.55 | 1 |
+| 50 | 0 % | 15 ms | 36 ms | 0.75 | 1 |
+| 55 | 0 % | 15 ms | 139 ms | 0.85 | 1 |
+| 60 | 0 % | 15 ms | 361 ms | 0.9 | 2 |
+| 65 | 0 % | 655 ms | 1.15 s | 1.0 | 60 |
+| 70 | 17 % (timeout) | 2.8 s | 5 s | 1.0 | 300 |
+| 80 | 70 % (timeout) | 5 s | 5 s | 1.0 | 1350 |
+
+Two pods:
+
+| Requests per second sent | Failed | p50 | p95 | Requests per pod |
+|---|---|---|---|---|
+| 60 | 0 % | 16 ms | 43 ms | 36 % and 64 % |
+| 100 | 0 % | 33 ms | 124 ms | 51 % and 49 % |
+| 115 | 0 % | 838 ms | 1.44 s | 47 % and 53 % |
+| 130 | 43 % (timeout) | 4.7 s | 5 s | 48 % and 52 % |
+
+| What | Result |
+|---|---|
+| CPU time of one request (name and description) | about 15 ms, so one core cannot answer more than about 67 per second; measured limit 61 to 63 |
+| The same with the name only, at 60 per second | p50 8 ms, 0.5 cores: about 9 ms per request |
+| Answers per second that reached a caller in time, from one pod, when 65, 70 and 80 are sent | about 63, 50 and 20 |
+| Pods during all of it | Stayed ready, 0 restarts |
+| The generator | 0.02 to 0.08 cores, 24 to 192 MiB |
+
+Found by running it:
+
+- The limit is a cliff, not a slope. Up to 50 requests per second per pod
+  nothing shows; at 60 the slowest 5 % wait 20 times longer than the median;
+  at 65 every request waits. One model call runs at a time, so a pod is a
+  queue with one counter, and a queue grows without end as soon as arrivals
+  are faster than service.
+- The slow answers start at about 85 % CPU, not at 100 %. An autoscaler that
+  adds pods at "CPU above 90 %" would add them after callers have noticed.
+  The target for step 8 comes from this table: about 45 requests per second
+  per pod, or about 65 % CPU.
+- Beyond the limit a pod gets worse than its limit. With 80 requests per
+  second sent to one pod, 20 answers per second reached a caller in time,
+  instead of about 60:
+  callers left after 5 s, the pod did not know and still computed their
+  answers (1350 requests in progress, with 400 callers at most). The pod
+  itself stayed ready the whole time, so nothing in Kubernetes reacted.
+  The service has no limit on how many requests may wait.
+- Two pods did not reach twice one pod: about 110 per second, not 124. Both
+  share the laptop's CPU with everything else, so how much of that is the
+  test bench is not known.
+- With two pods and 100 per second, the p95 was 124 ms; one pod at 50 had
+  36 ms. A Service does not send a request to the pod that is free: it picks
+  a pod for a connection, at random, and a connection stays where it is. At
+  60 per second over few connections, one pod got 64 % of the requests.
+- The text decides the cost. A request with a description needs about 15 ms
+  of CPU, one with only a name about 9 ms. A capacity number without the
+  payload it was measured with says little.
+- About once a minute, always at the same second, requests were slow for
+  about a second (up to 1.5 s for the caller) at any rate. A first
+  explanation was the memory limit: the container's memory, page cache
+  included, sat exactly at 1 GiB. A run with a limit of 2 GiB had the same
+  stalls, so that was not it. Sampled every 50 ms, the model thread was on a
+  CPU during a stall, not waiting for one and not blocked, and still fewer
+  calls finished. In the one minute that was sampled on the Mac itself,
+  that second had a burst of other work (the macOS kernel and a browser).
+  The laptop is the likely cause; that is not proven. Until the service runs
+  on machines of its own (stage 4), p50 and p95 of a run are usable here and
+  p99 is not.
+
+### Service level objectives
+
+A load test without a pass mark only produces numbers. A service level
+objective (SLO) is the pass mark: a promise about what callers get, written as
+a share of requests. What is measured is the indicator (SLI); the part that
+may go wrong is the error budget.
+
+| Objective | Indicator | Error budget |
+|---|---|---|
+| Requests succeed | Share of requests that get an answer that is not an error | 1 % |
+| Requests are fast | Share of the answered requests that took at most 250 ms | 5 % |
+
+The same two numbers are checked in two places:
+
+| Where | Question | When |
+|---|---|---|
+| `loadtest/slo.js`, as k6 thresholds | Would this release keep the promise? | Before it serves anyone. A run that misses one makes k6 exit with code 99, the Job fail and `make loadtest` fail |
+| `EmbeddingServiceErrors` and `EmbeddingServiceSlow` in the chart | Is the promise being kept? | While it serves |
+
+```bash
+make loadtest RATE=80 DURATION=2m    # ends with "The run kept the service level objectives."
+make loadtest-ramp PEAK=160          # from 20 to 160 requests per second in 2 min, 2 min there, down again
+make loadtest-ramp PEAK=90 RAMP=3m HOLD=5m
+```
+
+The share of fast requests as Prometheus sees it:
+
+```promql
+sum(rate(embedding_service_request_duration_seconds_bucket{route!="unmatched", le="0.25"}[5m]))
+  / sum(rate(embedding_service_request_duration_seconds_count{route!="unmatched"}[5m]))
+```
+
+| Decision | Why |
+|---|---|
+| 250 ms, not 200 or 300 | It is a bucket limit of the duration histogram. Prometheus then counts the fast requests exactly; any other value would be estimated inside a bucket |
+| Only answered requests are timed | A refusal ("busy", 503) takes a millisecond. Counted as a fast request, it would make the service look faster the more it refuses. A refusal counts against the first objective and is left out of the second, in the test (`expected_response:true`) and in the histogram of the service |
+| p95, not p99 | On the laptop p99 measures the laptop (see "Load test"). With machines of its own the objective can be made stricter |
+| The values come from the measurement | Below 50 requests per second per pod the p95 was under 50 ms, so 250 ms leaves room. They are first values: real ones are agreed with the people who own the product pages |
+| The numbers are written twice (test and alert), with a comment in each that names the other | They are read by two tools. One place would need a step that generates the other |
+| A ramp as a second scenario (`loadtest/ramp.js`) | Traffic after a campaign e-mail grows within minutes. It is the test the autoscaler has to pass in step 8 |
+
+Measured with two pods (their limit is about 110 requests per second):
+
+| Run | Result |
+|---|---|
+| 80 per second for 2 min | Passed: p95 75 ms, 0 of 9,601 failed |
+| 115 per second for 1 min | Failed on duration: p95 2.4 s, 0 % failed. `make` ended with an error |
+| Ramp to 90 | Passed: p95 75 ms, 0 of 20,249 failed |
+| Ramp to 160 | Failed on both: 77 % of 33,218 requests failed, p95 5 s (the timeout) |
+
+These runs were made before the service had a limit on waiting requests
+(see "Load shedding" for the same runs with it).
+
+The ramp to 160, second by second (from Prometheus and the access log):
+
+| Seconds | Requests sent per second | What happened |
+|---|---|---|
+| 0 to 105 | 20 rising to about 100 | More than 99 % of the answers within 250 ms |
+| 120 | about 115 | 89 % within 250 ms; 35 requests in progress |
+| 135 | about 135 | 68 %; 362 in progress |
+| 150 to 270 | 160 | No answer reached a caller any more. Requests in progress grew by about 100 every second |
+| 270 to 330 | Back to 20 | Still no answer in time: every new request stood behind about 14,000 others |
+| 300 | 20 | Highest value: 15,183 requests in progress in two pods |
+| about 400 | 0 (the test had ended at 337) | Requests in progress back to 0 |
+
+Found by running it:
+
+- Two minutes of too much traffic made the service useless for more than
+  three, and it did not come back when the traffic did. From second 150 on,
+  everything the pods computed was for callers that had given up. A request
+  that arrived when traffic was normal again waited behind all of them.
+- While that went on the two pods finished 54 to 61 requests per second
+  together, half of what they manage at their limit, with both CPUs full.
+  Why they were that slow was not measured.
+- A pod held up to 962 MiB of its limit of 1 GiB: every waiting request is
+  kept in memory. A longer peak would have ended in the container being
+  killed for memory, and its share of the traffic landing on the other pod.
+- The pods were ready the whole time and were not restarted. Nothing in
+  Kubernetes saw a problem.
+- `EmbeddingServiceErrors` stayed silent: the server answered every request
+  with 200, so it had no errors to count. `EmbeddingServiceSlow` and
+  `EmbeddingServiceQueueing` fired at second 225, 75 s after the last answer
+  had reached a caller. They were that early only because a run a few
+  minutes before had left them `pending`. Counted from second 120, when the
+  p95 crossed 250 ms, `for: 5m` would have fired them at about second 420,
+  after the test was over. Both stopped about 6 min after the test.
+- `EmbeddingServiceSlow` carries no `namespace` label: its query sums over
+  everything but the bucket (`sum by (le)`), and the labels are gone with
+  it. A search for the alerts of the namespace did not show it, and a rule
+  in Alertmanager that routes by namespace would not match it either. Since
+  then every alert sets the label itself (see "Load shedding").
+- About 12,000 waiting requests were gone within 45 s after the generator
+  had stopped, faster than two pods can compute that many answers. They were
+  counted as answered with 200. How they ended is not explained yet.
+- Missing in the service at that point: a limit on how many requests may
+  wait, with an immediate "busy" answer (503) for the rest. Adding pods
+  (step 8) makes the limit higher; it does not change what happens beyond
+  it. The next section adds the limit and repeats this run.
+
+### Load shedding
+
+A service that takes in every request has no limit on how long a request
+waits. Under too much traffic the wait grows past what callers accept, and
+from then on the service works for nobody (the ramp to 160 above). Load
+shedding is the limit: a pod takes in as many requests as it can answer in
+time and tells the others "busy" at once. Some callers are refused so that
+the rest are served.
+
+| What | How |
+|---|---|
+| The limit | `INFERENCE_QUEUE_LIMIT` (chart value `inference.queueLimit`), 10 per pod: the request in the model and the ones waiting for it |
+| A request beyond it | `503 Service Unavailable` with `Retry-After: 1`, within a millisecond, before any work is done for it |
+| Where it is checked | A FastAPI dependency (`admit` in `service/app.py`) on `/embed`, `/predict` and `/similar` |
+| In the metrics | Counted in `embedding_service_requests_total{status="503"}`; not in the duration histogram |
+| To see the value | `/info` returns `inference_queue_limit` |
+
+```bash
+make loadtest-ramp PEAK=160    # overload: about a quarter is refused, the rest is answered in time
+make loadtest RATE=80 DURATION=2m
+curl -s http://127.0.0.1:8000/info    # with "make forward": "inference_queue_limit": 10
+```
+
+| Decision | Why |
+|---|---|
+| Refuse before the work, not after a wait | A request that waits and then times out has cost a place in the queue and, in the end, the CPU for an answer nobody reads. The check runs on the event loop, before the request is handed to the thread that calls the model |
+| 503, not 429 | 429 means "you send too much" and belongs to a limit per caller. Here the service as a whole is busy, whoever asks |
+| `Retry-After` | Without it callers repeat the request at once and add to the traffic that caused the refusal |
+| A counter in the process, no lock | All requests of a process pass the check on one event loop, and between the comparison and the increment nothing else runs |
+| The health endpoints are not limited | A busy pod that fails its probes is restarted or taken out of the Service, and its traffic lands on the others |
+| A pod that refuses stays ready | It still answers as many requests as it can. Taking it out would move its whole share to the other pod |
+| Refused requests are counted but not timed | A refusal takes a millisecond; in the histogram it would make the p95 better the more is refused (see "Service level objectives") |
+| The limit is a value of the chart | It follows from how long one request takes on the CPU of the environment |
+
+The ramp to 160 requests per second with two pods, three times:
+
+| | No limit | Limit 16 | Limit 10 |
+|---|---|---|---|
+| Answered with 200 | 23 % of 33,218 | 76 % of 33,899 | 77 % of 33,869 |
+| Refused with 503 | none | 23.9 % | 23.0 % |
+| Timed out at the caller (5 s) | 77 % | none | none |
+| p95 of the answered requests | 5 s | 335 ms | 194 ms |
+| Answers per second at the peak | none reached a caller | about 105 | about 105 |
+| Most requests in progress | 15,183 | 32 | 20 |
+| Memory of a pod | up to 962 MiB, rising | about 730 MiB, flat | about 600 MiB, flat |
+| After the traffic was back at 20 per second | No answer in time until the test ended | 99.7 % within 250 ms in the first sample | 100 % within 250 ms in the first sample |
+
+80 requests per second for 2 minutes with two pods (normal traffic):
+
+| | No limit | Limit 10 | Limit 16 |
+|---|---|---|---|
+| p95 of the answered requests | 75 ms | 109 ms | 124 ms |
+| Refused | 0 of 9,601 | 90 (0.93 %) | 147 (1.53 %) |
+| Result of the run | passed | passed | failed on the share of errors |
+
+Found by running it:
+
+- The first limit was calculated and was wrong. 250 ms divided by 15 ms per
+  request gives 16. Under overload 95 % of the answers then took up to
+  335 ms: a pod at its limit needs about 19 ms per request, and when the
+  queue is full all the time every request waits the longest wait, not an
+  average one. The limit was lowered until the measured p95 was under 250 ms.
+- With the limit the two pods answered about 105 requests per second during
+  the overload, as many as they can. Without it they had answered nobody.
+  Everything above the capacity was refused; the limit does not add
+  capacity. That is the job of more pods (step 8).
+- The service was back the moment the traffic was: there was no backlog to
+  work off.
+- At normal traffic about 1 % of the requests are now refused, and the size
+  of the limit did not decide how many: the run with 16 refused more than
+  the run with 10. The pod logs show all 147 refusals of that run in three
+  moments of 1 to 3 seconds, in both pods in the same second. Those are the
+  stalls of the laptop (see "Load test"): for a moment no pod computes, 40
+  requests per second keep arriving at each, and the queue is full after a
+  quarter of a second. Without a limit the same stalls showed as a slow p99
+  and nothing failed.
+- So the limit turns "a few callers wait long" into "a few callers are
+  refused". That is a gain only for a caller that tries again: one second
+  later the stall is over. The load test does not retry, so it counts every
+  refusal as a failed request, and a run at 80 per second now ends near the
+  1 % mark and can pass or fail.
+- `EmbeddingServiceErrors` now sees an overload. Without the limit it had
+  stayed silent, because the server answered everything with 200. In the run
+  with limit 16 it was `pending` from second 165 and `firing` from second
+  465 (the next run had started at second 405).
+- Every alert now carries `namespace: embedding`: the rule sets the label
+  itself instead of relying on the query to keep it. Checked in Prometheus
+  with `ALERTS{namespace="embedding"}`, which now returns
+  `EmbeddingServiceSlow` too.
+- `make deploy` failed once during this work: the image tag contains a hash
+  of the uncommitted changes, an edit to this file changed the hash, and no
+  image with the new tag was on the nodes. Helm waited 3 minutes and rolled
+  back to the last good revision by itself. `make deploy IMAGE_TAG=...`
+  with the tag that had been built deployed it.
+
+Not done:
+
+- Callers that retry. A real caller would wait the `Retry-After` time and
+  try again, with a limit on the number of tries. The k6 script sends each
+  request once.
+- A deadline per request. A request that is taken in and then waits longer
+  than its caller does is still computed.
+- A limit in front of the pods. An ingress or a service mesh can refuse
+  before a request reaches a pod, and can send each request to the pod with
+  the fewest in progress. The Service of the cluster spreads connections,
+  not requests.
+
 ## Project layout
 
 ```
@@ -1048,6 +1359,13 @@ k8s/
   kind-cluster.yaml            The local Kubernetes cluster (kind), as a file
   mlflow-external.yaml         Namespace (with its pod security rule), and a cluster name for the MLflow server on the laptop
   monitoring-values.yaml       Which parts of kube-prometheus-stack run in the local cluster (Prometheus, Grafana)
+  loadtest-namespace.yaml      Namespace of the load generator
+  loadtest-job.yaml            One run of the load test: k6 as a Job
+loadtest/
+  slo.js                       The service level objectives, as pass marks of a test run
+  common.js                    What the scripts share: the request, the sample texts
+  constant-rate.js             k6 script: a fixed number of requests per second
+  ramp.js                      k6 script: traffic that grows, stays high and falls again
 charts/embedding-service/      Helm chart of the inference service
   Chart.yaml                   Name and version of the chart
   values.yaml                  The settings and their defaults

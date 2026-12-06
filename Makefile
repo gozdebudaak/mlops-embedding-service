@@ -1,5 +1,5 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
-	cluster cluster-registry cluster-load deploy forward monitoring prometheus grafana cluster-delete \
+	cluster cluster-registry cluster-load deploy forward monitoring prometheus grafana loadtest loadtest-ramp cluster-delete \
 	lint format test check
 
 help: ## Show the available targets
@@ -144,6 +144,55 @@ prometheus: ## Reach Prometheus in the cluster on http://127.0.0.1:9090
 
 grafana: ## Reach Grafana in the cluster on http://127.0.0.1:3000
 	$(KUBECTL) -n monitoring port-forward service/monitoring-grafana 3000:80
+
+# A load test from inside the cluster: k6 runs as a Job in the namespace
+# "loadtest" and calls the Service of the embedding service by name. The
+# scripts and the settings of the run are written into two ConfigMaps, then
+# the Job is created and its output is shown until it ends. The target fails
+# if the run missed a service level objective (loadtest/slo.js).
+#   make loadtest RATE=40 DURATION=2m
+#   make loadtest RATE=40 ENDPOINT=/similar
+#   make loadtest-ramp PEAK=160 RAMP=3m HOLD=5m
+RATE ?= 20
+DURATION ?= 1m
+START ?= 20
+PEAK ?= 100
+RAMP ?= 2m
+HOLD ?= 2m
+ENDPOINT ?= /predict
+TEXTS ?= full
+LOADTEST_SCRIPT ?= constant-rate.js
+KUBECTL_LOADTEST = $(KUBECTL) --namespace loadtest
+
+loadtest: ## Send RATE requests per second to the service for DURATION, from inside the cluster
+	$(KUBECTL) apply -f k8s/loadtest-namespace.yaml
+	$(KUBECTL_LOADTEST) create configmap k6-scripts --from-file=loadtest/ \
+		--dry-run=client -o yaml | $(KUBECTL_LOADTEST) apply -f -
+	$(KUBECTL_LOADTEST) create configmap k6-run \
+		--from-literal=SCRIPT=$(LOADTEST_SCRIPT) --from-literal=ENDPOINT=$(ENDPOINT) \
+		--from-literal=TEXTS=$(TEXTS) \
+		--from-literal=RATE=$(RATE) --from-literal=DURATION=$(DURATION) \
+		--from-literal=START=$(START) --from-literal=PEAK=$(PEAK) \
+		--from-literal=RAMP=$(RAMP) --from-literal=HOLD=$(HOLD) \
+		--dry-run=client -o yaml | $(KUBECTL_LOADTEST) apply -f -
+	@job=$$($(KUBECTL) create -f k8s/loadtest-job.yaml -o name) && echo "$$job" && \
+		for second in $$(seq 180); do \
+			$(KUBECTL_LOADTEST) logs $$job >/dev/null 2>&1 && break; sleep 1; \
+		done && \
+		$(KUBECTL_LOADTEST) logs --follow $$job | grep -v 'msg="Request Failed"' && \
+		for second in $$(seq 30); do \
+			code=$$($(KUBECTL_LOADTEST) get pods -l batch.kubernetes.io/job-name=$$(basename $$job) \
+				-o jsonpath='{.items[0].status.containerStatuses[0].state.terminated.exitCode}'); \
+			test -n "$$code" && break; sleep 1; \
+		done && \
+		if test "$$code" = 0; then echo "The run kept the service level objectives."; \
+		elif test "$$code" = 99; then echo "The run missed a service level objective (loadtest/slo.js)."; exit 1; \
+		else echo "k6 ended with exit code $$code."; exit 1; fi
+
+# The same Job with another script: from START requests per second up to
+# PEAK within RAMP, PEAK for HOLD, and down again.
+loadtest-ramp: LOADTEST_SCRIPT = ramp.js
+loadtest-ramp: loadtest ## Grow the traffic from START to PEAK requests per second, hold it, and let it fall
 
 cluster-delete: ## Delete the local cluster and everything in it
 	kind delete cluster --name $(CLUSTER)

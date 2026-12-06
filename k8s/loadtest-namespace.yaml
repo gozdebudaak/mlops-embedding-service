@@ -1,0 +1,15 @@
+# The load generator runs in the cluster, in a namespace of its own
+# ("make loadtest"). It calls the service the way another service in the
+# cluster would: by the name of its Service. A tunnel from the laptop
+# ("make forward") would measure the tunnel.
+#
+# A namespace of its own keeps the generator out of the numbers of the
+# service: the dashboard and the alerts of the service look at the namespace
+# "embedding" only. Deleting the namespace removes every trace of the tests.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: loadtest
+  labels:
+    # Same rule as for the service: no pod runs as root here.
+    pod-security.kubernetes.io/enforce: restricted

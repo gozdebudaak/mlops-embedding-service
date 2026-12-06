@@ -39,6 +39,15 @@ resources:
     cpu: "1"
     memory: 1Gi
 
+inference:
+  # Requests one pod takes in at the same time: the one in the model and the
+  # ones waiting for it. One more is refused at once with 503. The right
+  # number depends on how fast a CPU of the environment is, so it is measured
+  # with the overload test ("make loadtest-ramp PEAK=160"): the largest
+  # number with which 95 % of the answered requests still take less than
+  # 250 ms. Here 16 gave 335 ms and 10 gave 194 ms.
+  queueLimit: 10
+
 service:
   # Port of the Service. The container always listens on 8000.
   port: 80

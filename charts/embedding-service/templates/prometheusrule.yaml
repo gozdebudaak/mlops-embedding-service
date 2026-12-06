@@ -16,6 +16,10 @@ they belong to an agreed service level once there is one.
 at during the day. Sending them anywhere (Alertmanager) is not part of this
 chart.
 
+Every alert is given the namespace of the release as a label. A query that
+adds series up ("sum") drops their labels, and an alert without a namespace
+is found by nobody who searches or routes alerts by namespace.
+
 The text in backticks is not rendered by Helm: Prometheus fills it in when
 the alert fires.
 */}}
@@ -32,7 +36,9 @@ spec:
     - name: {{ .Release.Name }}
       rules:
         # More than 1 % of the answers are server errors. "or vector(0)"
-        # keeps the query alive when no request has failed yet.
+        # keeps the query alive when no request has failed yet. A request
+        # that is refused because the pod is busy is answered with 503 and
+        # counts: for its caller it failed.
         - alert: EmbeddingServiceErrors
           expr: |
             (sum(rate(embedding_service_requests_total{ {{ $service }}, status=~"5.."}[5m])) or vector(0))
@@ -40,19 +46,27 @@ spec:
           for: 5m
           labels:
             severity: critical
+            namespace: {{ .Release.Namespace }}
           annotations:
             summary: The embedding service answers with server errors
             description: {{`"{{ $value | humanizePercentage }} of the requests of the last 5 minutes got a 5xx answer. Dashboard: 'Requests by route and status', then 'Requests by model version' and 'Container restarts'."`}}
         # Requests are slow for the caller, whatever the reason. A caller
         # that gives up after a timeout is not counted as an error by the
         # server: this alert and the next one see that case.
+        #
+        # 1 % of errors above and 0.25 s here are the service level
+        # objectives; the load test checks the same two numbers
+        # (loadtest/slo.js). 0.25 is a bucket limit of the histogram, so
+        # "p95 above 0.25 s" is exactly "fewer than 95 % of the requests
+        # were answered within 0.25 s", without interpolation.
         - alert: EmbeddingServiceSlow
           expr: |
             histogram_quantile(0.95, sum by (le) (
-              rate(embedding_service_request_duration_seconds_bucket{ {{ $service }}, route!="unmatched"}[5m]))) > 0.5
+              rate(embedding_service_request_duration_seconds_bucket{ {{ $service }}, route!="unmatched"}[5m]))) > 0.25
           for: 5m
           labels:
             severity: critical
+            namespace: {{ .Release.Namespace }}
           annotations:
             summary: The embedding service is slow
             description: {{`"The slowest 5 % of the requests of the last 5 minutes took longer than {{ $value | humanizeDuration }}. Dashboard: 'Requests in progress per pod' (queueing?), 'CPU throttled', 'Memory per pod'."`}}
@@ -64,6 +78,7 @@ spec:
           for: 5m
           labels:
             severity: warning
+            namespace: {{ .Release.Namespace }}
           annotations:
             summary: Requests are waiting in a pod of the embedding service
             description: {{`"Pod {{ $labels.pod }} had {{ $value | humanize }} requests in progress on average over 5 minutes. More traffic than the pods can serve: more replicas are needed."`}}
@@ -76,6 +91,7 @@ spec:
           for: 2m
           labels:
             severity: critical
+            namespace: {{ .Release.Namespace }}
           annotations:
             summary: No pod of the embedding service can be scraped
             description: "Prometheus reaches no pod of the service: the pods are down, or they are no longer found (ServiceMonitor, labels)."
@@ -87,6 +103,7 @@ spec:
           for: 10m
           labels:
             severity: warning
+            namespace: {{ .Release.Namespace }}
           annotations:
             summary: Pods of the embedding service are not ready
             description: {{`"{{ $value }} pod(s) of the Deployment have not been ready for 10 minutes. A rollout that hangs, a pod that cannot start (registry, memory), or a node that is gone."`}}
@@ -95,6 +112,7 @@ spec:
             increase(kube_pod_container_status_restarts_total{ {{ $objects }}, container="service"}[30m]) > 2
           labels:
             severity: warning
+            namespace: {{ .Release.Namespace }}
           annotations:
             summary: A container of the embedding service keeps restarting
             description: {{`"Pod {{ $labels.pod }} was restarted {{ $value | humanize }} times in 30 minutes. A liveness probe that fails or a memory limit that is hit: 'kubectl describe pod' shows the last reason."`}}
@@ -106,6 +124,7 @@ spec:
           for: 15m
           labels:
             severity: warning
+            namespace: {{ .Release.Namespace }}
           annotations:
             summary: Pods of the embedding service serve different model versions
             description: {{`"{{ $value }} versions of the classifier have been serving for 15 minutes. Dashboard: 'Pods by model version'. 'helm history' shows the release that did not finish."`}}

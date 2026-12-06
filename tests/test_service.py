@@ -1,4 +1,5 @@
 import os
+import threading
 
 import numpy as np
 import pandas as pd
@@ -406,3 +407,102 @@ def test_metrics_name_the_loaded_models(client: TestClient) -> None:
     )
 
     assert expected in metric_lines(client)
+
+
+class BlockingEmbedder(FakeEmbedder):
+    """A model call that can be held, so that a test can fill the queue."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.release.set()  # not held until a test says so
+
+    def encode(self, texts: list[str], show_progress: bool = False) -> np.ndarray:
+        self.entered.set()
+        assert self.release.wait(timeout=5)
+        return super().encode(texts, show_progress)
+
+
+@pytest.fixture
+def busy_service(
+    monkeypatch: pytest.MonkeyPatch,
+    classifier_loader: CountingLoader,
+    catalog_loader: CountingLoader,
+):
+    """A service that takes in one request at a time, with its model call held."""
+    monkeypatch.setenv("INFERENCE_QUEUE_LIMIT", "1")
+    embedder = BlockingEmbedder()
+    app = create_app(
+        embedder_loader=lambda: embedder,
+        classifier_loader=classifier_loader,
+        catalog_loader=catalog_loader,
+    )
+    with TestClient(app) as started:
+        embedder.entered.clear()
+        embedder.release.clear()
+        answers: list[int] = []
+        first = threading.Thread(
+            target=lambda: answers.append(
+                started.post("/predict", json={"name": "Slim fit jeans"}).status_code
+            )
+        )
+        first.start()
+        assert embedder.entered.wait(timeout=5)  # the first request is in the model
+        try:
+            yield started, embedder, first, answers
+        finally:
+            embedder.release.set()
+            first.join(timeout=5)
+
+
+def test_a_request_beyond_the_queue_limit_is_refused_at_once(busy_service) -> None:
+    client, _, _, _ = busy_service
+
+    refused = client.post("/predict", json={"name": "Wool coat"})
+
+    assert refused.status_code == 503
+    assert refused.headers["Retry-After"] == "1"
+
+
+def test_a_refused_request_does_not_stop_the_one_in_the_model(busy_service) -> None:
+    client, embedder, first, answers = busy_service
+    client.post("/predict", json={"name": "Wool coat"})  # refused
+
+    embedder.release.set()
+    first.join(timeout=5)
+
+    assert answers == [200]
+    # The place is free again.
+    assert client.post("/predict", json={"name": "Wool coat"}).status_code == 200
+
+
+def test_the_health_endpoints_answer_while_the_queue_is_full(busy_service) -> None:
+    client, _, _, _ = busy_service
+
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/readyz").status_code == 200
+
+
+def test_refused_requests_are_counted_but_not_timed(busy_service) -> None:
+    client, embedder, first, _ = busy_service
+    client.post("/predict", json={"name": "Wool coat"})  # refused
+    embedder.release.set()
+    first.join(timeout=5)
+
+    lines = metric_lines(client)
+
+    assert 'embedding_service_requests_total{route="/predict",status="503"} 1.0' in lines
+    assert 'embedding_service_requests_total{route="/predict",status="200"} 1.0' in lines
+    assert 'embedding_service_request_duration_seconds_count{route="/predict"} 1.0' in lines
+    assert "embedding_service_requests_in_progress 0.0" in lines
+
+
+def test_queue_limit_comes_from_the_environment(busy_service) -> None:
+    client, _, _, _ = busy_service
+
+    assert client.get("/info").json()["inference_queue_limit"] == 1
+
+
+def test_queue_limit_has_a_default(client: TestClient) -> None:
+    assert client.get("/info").json()["inference_queue_limit"] == 10

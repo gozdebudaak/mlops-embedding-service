@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 
 import anyio.to_thread
 import numpy as np
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
@@ -58,6 +58,29 @@ TOP_CATEGORIES = 3
 # INFERENCE_CONCURRENCY: requests that may run in the models at the same time;
 # the others wait in a queue inside the process.
 INFERENCE_CONCURRENCY_ENV = "INFERENCE_CONCURRENCY"
+
+# INFERENCE_QUEUE_LIMIT: requests one process takes in at the same time, the
+# one in the models and the ones waiting for it. A request beyond that is
+# refused at once with 503 ("load shedding").
+#
+# Without a limit the queue grows for as long as requests arrive faster than
+# they are answered. Callers give up after their timeout, the process does not
+# know and goes on computing their answers, and soon every answer is for
+# someone who has left (measured: see "Load shedding" in the README). With a
+# limit, the callers that are taken in get their answer in time and the
+# others hear "busy" in a millisecond and can try again or do without.
+#
+# The default of 10 was measured, not calculated. The calculation said 16:
+# a request takes about 15 ms of CPU, so the last one in a full queue would
+# wait about 240 ms, just under the 250 ms that 95 % of the requests have to
+# meet. Under overload 95 % of the answers then took up to 335 ms: a busy pod
+# needs closer to 19 ms per request, and when the queue is always full every
+# request waits the longest time, not the average one. With 10 the same
+# overload gave 194 ms.
+INFERENCE_QUEUE_LIMIT_ENV = "INFERENCE_QUEUE_LIMIT"
+DEFAULT_QUEUE_LIMIT = 10
+# What a refused caller is told to wait, in seconds (the Retry-After header).
+RETRY_AFTER_SECONDS = 1
 
 
 def setting(name: str, default: int = 1) -> int:
@@ -103,10 +126,12 @@ def create_app(
         # of requests that can be inside the models at once.
         limiter = anyio.to_thread.current_default_thread_limiter()
         limiter.total_tokens = setting(INFERENCE_CONCURRENCY_ENV)
+        app.state.queue_limit = setting(INFERENCE_QUEUE_LIMIT_ENV, DEFAULT_QUEUE_LIMIT)
         logger.info(
-            "Model calls at the same time: %d, threads per call: %d",
+            "Model calls at the same time: %d, threads per call: %d, requests taken in: %d",
             limiter.total_tokens,
             threads,
+            app.state.queue_limit,
         )
 
         started = time.perf_counter()
@@ -163,6 +188,28 @@ def create_app(
 
     app = FastAPI(title="Product embedding service", lifespan=lifespan)
     app.state.ready = False
+    # Requests that are inside the model endpoints right now.
+    app.state.admitted = 0
+
+    # The door of the model endpoints. It runs on the event loop before a
+    # request joins the queue of the models, so refusing costs no model time,
+    # and the count needs no lock: only one thread ever changes it.
+    async def admit(request: Request) -> AsyncIterator[None]:
+        state = request.app.state
+        if state.admitted >= state.queue_limit:
+            request.state.refused = True
+            raise HTTPException(
+                status_code=503,
+                detail="The service is busy. Try again shortly.",
+                headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+            )
+        state.admitted += 1
+        try:
+            yield
+        finally:
+            state.admitted -= 1
+
+    model_endpoint = [Depends(admit)]
 
     # Every request to a model endpoint is counted and timed here, around the
     # endpoint. The label is the route ("/predict"), never the raw path: a
@@ -184,7 +231,11 @@ def create_app(
             route_label = route.path if route is not None else "unmatched"
             metrics.in_progress.dec()
             metrics.requests.labels(route=route_label, status=str(status)).inc()
-            metrics.duration.labels(route=route_label).observe(time.perf_counter() - started)
+            # A refused request is counted (status 503) but not timed: it
+            # takes a millisecond, and many of them would make the service
+            # look fast exactly when it is turning callers away.
+            if not getattr(request.state, "refused", False):
+                metrics.duration.labels(route=route_label).observe(time.perf_counter() - started)
 
     # The four endpoints below are "async def": they run on the event loop
     # and never wait in the queue of the model endpoints, so they stay fast
@@ -233,13 +284,14 @@ def create_app(
             text_template_version=TEXT_TEMPLATE_VERSION,
             inference_threads=request.app.state.inference_threads,
             inference_concurrency=request.app.state.inference_concurrency,
+            inference_queue_limit=request.app.state.queue_limit,
             started_at=request.app.state.started_at,
         )
 
     # The model endpoints are plain "def": the model call is CPU work, and
     # FastAPI runs plain functions in the thread pool, so the event loop
     # stays free to answer the health endpoints.
-    @app.post("/embed")
+    @app.post("/embed", dependencies=model_endpoint)
     def embed(product: ProductText, request: Request) -> EmbedResponse:
         """Return the vector of one product text."""
         embedder: Embedder = request.app.state.embedder
@@ -251,7 +303,7 @@ def create_app(
             text_template_version=TEXT_TEMPLATE_VERSION,
         )
 
-    @app.post("/predict")
+    @app.post("/predict", dependencies=model_endpoint)
     def predict(product: ProductText, request: Request) -> PredictResponse:
         """Suggest a product category for one product text."""
         classifier: LoadedClassifier = request.app.state.classifier
@@ -264,7 +316,7 @@ def create_app(
             classifier_version=classifier.version,
         )
 
-    @app.post("/similar")
+    @app.post("/similar", dependencies=model_endpoint)
     def similar(query: SimilarRequest, request: Request) -> SimilarResponse:
         """Return the catalog products most similar to one product text."""
         catalog: Catalog = request.app.state.catalog

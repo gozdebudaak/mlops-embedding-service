@@ -1,0 +1,63 @@
+# One run of the load test: a Job, that is a pod that is started once, runs
+# to its end and is not restarted. "make loadtest" creates it.
+#
+# The script and the settings of the run are not part of the image; they are
+# given to the pod as two ConfigMaps that "make loadtest" writes first:
+#   k6-scripts   the files of the folder loadtest/
+#   k6-run       RATE, DURATION, ... as environment variables
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # Every run gets a name of its own ("k6-x7k2p"), so the result of an
+  # earlier run can still be read ("kubectl -n loadtest logs job/k6-x7k2p").
+  generateName: k6-
+  namespace: loadtest
+spec:
+  # A failed run is a result, not something to try again.
+  backoffLimit: 0
+  # The Job and its pod are deleted an hour after the run has ended.
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 12345
+        runAsGroup: 12345
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: k6
+          # The version is pinned: a number of last month is only comparable
+          # with one of today if the same tool produced both.
+          image: grafana/k6:2.4.0
+          args:
+            - run
+            # k6 would otherwise send a usage report to its maker.
+            - --no-usage-report
+            - /scripts/$(SCRIPT)
+          envFrom:
+            - configMapRef:
+                name: k6-run
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          # No CPU limit on purpose: a generator that is throttled sends late
+          # and reports its own delay as the delay of the service.
+          resources:
+            requests:
+              cpu: "1"
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: scripts
+          configMap:
+            name: k6-scripts

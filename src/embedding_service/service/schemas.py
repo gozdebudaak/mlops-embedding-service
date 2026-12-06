@@ -93,4 +93,6 @@ class InfoResponse(BaseModel):
     inference_threads: int
     # Requests that may run in the models at the same time.
     inference_concurrency: int
+    # Requests taken in at the same time; one more is refused with 503.
+    inference_queue_limit: int
     started_at: datetime
