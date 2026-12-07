@@ -31,7 +31,7 @@ product catalog -> batch embedding job -+
 
 - [x] 1. Batch embedding job, classifier training, MLflow tracking and model registry
 - [x] 2. FastAPI inference service (`/embed`, `/similar`, `/predict`), tests, non-root Docker image
-- [ ] 3. Helm chart, HPA, Prometheus metrics, Grafana dashboard, alert rules, load test, model rollout and rollback
+- [x] 3. Helm chart, HPA, Prometheus metrics, Grafana dashboard, alert rules, load test, model rollout and rollback
 - [ ] 4. AWS: EKS, ECR, S3 for model artifacts, IRSA
 - [ ] 5. Optional: the same embedding job on Databricks
 
@@ -120,7 +120,7 @@ make promote VERSION=1   # champion -> version 1
 
 ## Inference service
 
-Work in progress (stage 2). At startup the service loads the embedding model,
+At startup the service loads the embedding model,
 the classifier version that the `champion` alias points to and the catalog
 vectors that classifier was trained on, then answers requests from memory. It needs the MLflow server
 (`make mlflow-ui`) and a released model version, so run `make pipeline` and
