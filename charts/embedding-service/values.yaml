@@ -75,6 +75,14 @@ connection:
   # the autoscaler needs to add a pod. 0 switches it off.
   maxAgeSeconds: 30
 
+shutdown:
+  # Seconds a pod goes on serving after it was told to go, before its
+  # process is asked to stop. The time the environment needs to stop sending
+  # it new connections: a moment inside a cluster, longer with a load
+  # balancer in front that has to take the pod out of its list. Every pod of
+  # a rollout waits this long, so a rollout gets slower by it.
+  drainSeconds: 10
+
 service:
   # Port of the Service. The container always listens on 8000.
   port: 80

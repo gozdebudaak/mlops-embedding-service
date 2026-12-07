@@ -109,11 +109,13 @@ Every registered model version carries tags that name the embedding model,
 the data hash, the catalog run and the commit that produced it, so the
 registry alone answers "what is this version made of".
 
-Release and rollback are alias moves, not rebuilds:
+Choosing the version to release is an alias move, not a rebuild. The alias
+says which version the next deploy gives the pods (see "Releasing a model
+version"); it changes no running pod.
 
 ```bash
-make promote                                                      # champion -> candidate version
-uv run python -m embedding_service.pipeline.promote --version 1   # roll back to version 1
+make promote             # champion -> the candidate version
+make promote VERSION=1   # champion -> version 1
 ```
 
 ## Inference service
@@ -779,6 +781,7 @@ fixed in the templates.
 | `resources` | 1 CPU, 1Gi | A node type with another CPU may need other numbers |
 | `inference.queueLimit` | 10 | How many requests a pod takes in before it answers "busy". It depends on how fast a CPU of the environment is and is measured with the overload test (see "Load shedding") |
 | `connection.maxAgeSeconds` | 30 | How long a caller keeps one connection, and so how long a new pod waits for its share of the traffic. About the time the autoscaler of the environment needs to add a pod |
+| `shutdown.drainSeconds` | 10 | How long a pod goes on serving after it was told to go. The time the environment needs to stop sending it new connections: a moment inside a cluster, longer behind a load balancer (see "Rollout without lost requests") |
 | `service.port` | 80 | |
 | `metrics.serviceMonitor.enabled` | `false` | The object needs the Prometheus Operator in the cluster. `make deploy` sets it to `true` when the cluster knows the kind |
 | `metrics.prometheusRule.enabled` | `false` | The alert rules; the same reason and the same switch |
@@ -827,9 +830,10 @@ through the Service:
 | `helm rollback embedding-service --wait` | 17 s. 4 of 427 requests failed |
 | `make deploy MODEL_VERSION=99` (no such version) | The new pod exited at startup and was restarted; after the timeout Helm rolled the release back. 0 of 471 requests failed: the old pods are only removed when a new one is ready |
 
-The failed requests at the moment an old pod is removed are not solved yet;
-that is the subject of the zero-downtime step. The registry is still needed
-when a pod starts, also with a pinned number.
+The failed requests at the moment an old pod is removed were solved later
+(see "Rollout without lost requests"), and the three cases were measured
+again with more traffic (see "Model release and rollback under load"). The
+registry is still needed when a pod starts, also with a pinned number.
 
 ### Metrics
 
@@ -1527,6 +1531,172 @@ Not done:
 - More pods before a known peak (a campaign e-mail has a send time):
   a higher minimum for those hours.
 - A caller that retries (see "Load shedding").
+
+### Rollout without lost requests
+
+Every release replaces the pods: a new image, a new model version, a changed
+setting. A rollout that loses requests makes every release a small outage,
+and releases become rare. Measured first, as it was: 60 requests per second
+to two pods, and a deploy of another image tag after 40 seconds.
+
+| | Before, run 1 | Before, run 2 | With the changes, run 1 | With the changes, run 2 |
+|---|---|---|---|---|
+| Requests | 8,964 | 9,001 | 8,968 | 9,000 |
+| Got no HTTP answer | 21 | 21 | 1 | 0 |
+| of these `connection refused` | 19 | 20 | 0 | 0 |
+| of these `connection reset` | 2 | 1 | 1 | 0 |
+| Refused as busy (503) | 294 | 162 | 295 | 91 |
+| p95 of the answered requests | 190 ms | 147 ms | 156 ms | 104 ms |
+| From the first new pod to the last old pod gone | 31 s | 25 s | 41 s | 39 s |
+
+All 42 requests without an answer of the first two runs fell into the two
+seconds in which an old pod was removed.
+
+**Why.** When a pod is to be removed, two things start at the same moment.
+The kubelet tells the process to stop (SIGTERM), and the pod is taken out of
+the list of addresses behind the Service, a change that every node has to
+hear of before it stops sending the pod new connections. The process is
+faster: uvicorn stops listening at once and is gone 100 ms later. For a
+moment new connections still arrive at an address where nobody listens.
+
+**The changes**, all in the Deployment of the chart:
+
+| What | How | Why |
+|---|---|---|
+| A wait before the process is told to stop | `lifecycle.preStop.sleep`, 10 s (`shutdown.drainSeconds`) | During the wait the pod serves as before, and the nodes have time to learn that it is leaving. Only then comes SIGTERM |
+| Time to stop | `terminationGracePeriodSeconds`: the wait plus 20 s | The wait counts against it. What is left is for the requests in progress; after it the process is killed |
+| A new pod first, then an old one away | `strategy.rollingUpdate`: `maxSurge: 1`, `maxUnavailable: 0` | Never fewer pods than before. The defaults (25 % each) round to the same with 2 pods, and to "two pods missing at a time" with 8 |
+
+What was already there and is needed for this: a readiness probe that is true
+only when the models are loaded and warmed up (a new pod gets traffic when it
+can answer), and a process that finishes the requests in progress when it is
+asked to stop (uvicorn does; its log shows `Shutting down` and `Finished
+server process` 100 ms apart).
+
+```bash
+make loadtest RATE=60 DURATION=2m30s             # in one terminal
+make deploy IMAGE_TAG=<another tag on the nodes>   # in a second one, 40 s later
+kubectl --context kind-embedding -n embedding get pods --watch
+```
+
+Found by running it:
+
+- The wait removed the lost requests: 42 in two rollouts before, 1 in two
+  rollouts after, and no `connection refused` any more.
+- The one request that was still lost got a `connection reset` in the second
+  in which an old process stopped. The caller sent it on a connection it had
+  kept open, at the moment the process closed that connection. Not fixed. A
+  pod that knows it is leaving could answer with `Connection: close` during
+  the wait, so that callers leave before it stops; the process does not
+  learn of the wait today.
+- Requests are still refused as busy during a rollout, and how many differs
+  from run to run (91 to 295). In the last run the logs of all pods were
+  kept: 40 of the 91 refusals fell into two seconds before the rollout began
+  and into the stall of the laptop at second :16, the others into the
+  seconds in which the connections of a stopping pod moved to the other
+  pods. For up to a minute after a rollout the pod that became ready first
+  holds more connections than the second one (39 against 15 requests per
+  second in one run), until the connections have reached their age.
+- A rollout with the wait takes about 40 s for two pods instead of about
+  30 s: 13 s for a new pod to be ready, and 10 s of waiting for each old one.
+- A release counts as "without downtime" here when no request is lost and
+  the number of pods never falls. A request that is refused as busy is
+  answered, with an instruction to try again; a caller that does is served.
+
+Not done:
+
+- A PodDisruptionBudget. A rollout is one way pods are removed; the drain of
+  a node (an upgrade of the cluster) is another, and only the budget limits
+  how many pods of the service that may take at once.
+- The pods of a release on different nodes (`topologySpreadConstraints`).
+  Two pods on one node are both gone when the node is.
+
+### Model release and rollback under load
+
+A new model version is the release that is most likely to be taken back: it
+can load, answer fast and still answer worse. The way back is therefore
+measured like the way forward. 60 requests per second to two pods, the
+command given after 40 seconds; times are counted from the command.
+
+| | `make deploy MODEL_VERSION=4` | `make rollback` | `make deploy MODEL_VERSION=99` (no such version) |
+|---|---|---|---|
+| Requests | 9,001 | 9,001 | 18,001 (5 minutes) |
+| Got no HTTP answer | 0 | 0 | 0 |
+| Refused as busy (503) | 196 | 128 | 166 |
+| p95 of the answered requests | 163 ms | 117 ms | 101 ms |
+| The command returned after | 26 s | 29 s | 181 s, with an error |
+| First answer of the new version | 16 s | 15 s | never |
+| Last answer of the old version on a new connection | 25 s | 26 s | |
+| Both versions answered for | 9 s | 11 s | |
+| Last old pod gone | 38 s | 38 s | |
+
+Which version answered was asked about four times a second, each time on a
+new connection (`GET /info` through the Service).
+
+```bash
+make promote                # "champion" -> the candidate version
+make deploy                 # releases the version "champion" points to
+make rollback               # back to the revision before
+make model-version          # what the pods run, what the registry would release
+make promote VERSION=3      # point "champion" back
+```
+
+**What a rollback is.** `helm rollback` does not undo anything. It adds a
+revision with the content of the one before (`helm history` shows "Rollback
+to 48") and the Deployment replaces the pods as in any rollout: same
+strategy, same wait, same 26 to 29 seconds. Helm keeps the old revisions in
+the cluster, so the command needs neither the registry nor this repository.
+The pods it starts load their model from the registry like every pod.
+
+**Two places say which model is released.** The alias `champion` in the
+registry says what the next deploy releases; the Helm release says what runs.
+A rollback changes only the second. Tried: with the pods back on version 3
+and `champion` still on version 4, a `make deploy` for another reason
+released version 4 again. `make rollback` therefore ends with
+`make model-version`, which prints both numbers and, when they differ, the
+command that points the alias back. In an incident the order is: roll back
+first (it needs no decision and no other system), then the alias.
+
+**Two versions answer at once.** For about 10 seconds a caller gets answers
+from both versions, in no order. Every answer says which one gave it
+(`classifier_version`). A version can only be released this way if callers
+can live with both at the same time: same categories, same shape of the
+answer. A caller on a connection it keeps open can reach an old pod a little
+longer still, until that pod has finished its wait.
+
+**A release that cannot start never reaches a caller.** With version 99 the
+new pod exited at startup (`Model Version ... not found`) and was restarted
+again and again (`CrashLoopBackOff`). It never became ready, so no old pod
+was removed (`maxUnavailable: 0`) and all 1,513 probes were answered by
+version 3. After the timeout of three minutes Helm put the release back
+(`--rollback-on-failure`) and `make deploy` failed.
+
+Found by running it:
+
+- No request was lost in any of the three runs.
+- Requests are refused as busy also when no pod is replaced: 166 in the
+  five minutes of the failed release, about 83 per two and a half minutes.
+  That is the share of the laptop (see "Load shedding") in the 196 and 128
+  of the two rollouts.
+- The rollback is not faster than the release. What limits both is the time
+  a new pod needs to be ready, about 15 seconds here (start, load two
+  models and the catalog, pass the startup probe).
+- The failed release needed three minutes to be given up, the timeout of
+  `helm upgrade --wait`. Nobody was affected in that time, but a pipeline
+  waits that long for its answer.
+
+Not done:
+
+- A version that loads and answers worse passes every check here: the
+  probes ask "can you answer", not "are the answers good". What would catch
+  it: a comparison of the candidate with `champion` on the same test data
+  before `make promote`, and a release to a small share of the traffic
+  first (a canary), with its error rate, its response time and the
+  categories it predicts compared with the old version's.
+- A rollback that starts by itself when an alert fires (Argo Rollouts and
+  Flagger do this with a canary).
+- A check in `make deploy` that warns when it is about to release a version
+  that was rolled back.
 
 ## Project layout
 

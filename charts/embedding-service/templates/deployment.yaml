@@ -24,6 +24,17 @@ spec:
   selector:
     matchLabels:
       {{- include "embedding-service.selectorLabels" . | nindent 6 }}
+  # How the pods are replaced when the template changes (a new image, a new
+  # model version). One new pod is started first ("maxSurge"); an old pod is
+  # removed only when the new one is ready ("maxUnavailable: 0"). The service
+  # never has fewer pods than before the rollout, at the price of room for
+  # one more pod. The defaults (25 % each) round to the same for 2 pods but
+  # not for 8, where two pods would be missing at a time.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   template:
     metadata:
       labels:
@@ -35,6 +46,10 @@ spec:
       # The service never calls the Kubernetes API, so it gets no token for
       # it. By default every pod has one mounted.
       automountServiceAccountToken: false
+      # How long a pod may take to stop, from the moment it is told to go
+      # until it is killed. The wait of the preStop hook below is part of
+      # it; the rest is for the requests that are still being answered.
+      terminationGracePeriodSeconds: {{ add .Values.shutdown.drainSeconds 20 }}
       # What the process may do if someone gets to run code in it. The image
       # already runs as user 10001; this makes the cluster refuse to start it
       # in any other way, whatever a later image says.
@@ -87,6 +102,17 @@ spec:
             # so that the Service can choose a pod again.
             - name: CONNECTION_MAX_AGE_SECONDS
               value: {{ .Values.connection.maxAgeSeconds | quote }}
+          # What happens before the process is asked to stop: nothing, for a
+          # few seconds. When a pod is to be removed, two things start at the
+          # same moment: the pod is told to stop, and every node is told to
+          # send it no new connections. The second takes a moment to arrive
+          # everywhere. A process that has already stopped listening then
+          # still gets connections, and those callers see "connection
+          # refused". During the wait the pod keeps answering as before.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ .Values.shutdown.drainSeconds }}
           # Requests are what the scheduler reserves on a node for this pod.
           # Limits are what the kernel enforces: above the CPU limit the
           # container is paused until the next 100 ms period, above the

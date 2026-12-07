@@ -1,9 +1,13 @@
 """Point the "champion" alias at a registered model version.
 
-The inference service loads whatever version "champion" points to, so moving
-the alias is how a model is released, and moving it back is the rollback.
+"champion" is the version that the next deploy releases: "make deploy" reads
+the alias once and gives the pods the number. Moving the alias changes no
+running pod. After a rollback of the release ("make rollback") the alias has
+to be moved back as well, or the next deploy releases the same version again.
 
 Run with: uv run python -m embedding_service.pipeline.promote [--version N]
+or:       make promote            (the candidate)
+          make promote VERSION=N
 """
 
 from __future__ import annotations
@@ -47,7 +51,7 @@ def main() -> None:
     client.set_registered_model_alias(name, CHAMPION_ALIAS, version)
     print(f"{name}: '{CHAMPION_ALIAS}' now points to version {version} (was {previous})")
     if previous and previous != version:
-        print(f"Rollback: uv run python -m embedding_service.pipeline.promote --version {previous}")
+        print(f"To point it back: make promote VERSION={previous}")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
-	cluster cluster-registry cluster-load deploy forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp cluster-delete \
+	cluster cluster-registry cluster-load deploy rollback model-version forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp cluster-delete \
 	lint format test check
 
 help: ## Show the available targets
@@ -16,8 +16,8 @@ train: ## Step 3: train and register the category classifier
 
 pipeline: data embed train ## Run steps 1 to 3 in order
 
-promote: ## Point the "champion" alias at the candidate version
-	uv run python -m embedding_service.pipeline.promote
+promote: ## Point the "champion" alias at the candidate version, or at VERSION
+	uv run python -m embedding_service.pipeline.promote $(if $(VERSION),--version $(VERSION))
 
 # Port 5001: macOS uses 5000 for AirPlay Receiver.
 MLFLOW_PORT ?= 5001
@@ -120,6 +120,30 @@ deploy: ## Install or upgrade the Helm release of the service in the local clust
 		--set metrics.prometheusRule.enabled=$(PROMETHEUS_OPERATOR) \
 		--set autoscaling.enabled=$(AUTOSCALING) \
 		--wait --timeout 3m --rollback-on-failure
+
+# Back to the revision before the last one: image, model version and settings
+# as they were. Helm does not delete the revision that is taken back; it adds
+# a new one with the old content, so "helm history" shows the release and the
+# way back. Helm keeps the old revisions in the cluster, so the command asks
+# nothing of the registry or of this repository. The pods it starts still
+# load their model from the registry, like every pod.
+#
+# It does not change the registry. "champion" still points to the version
+# that was taken back, and the next "make deploy" would release it again.
+# "make model-version" shows both numbers and says how to make them agree.
+rollback: ## Put the release back to the revision before the last one
+	$(HELM) rollback $(RELEASE) --wait --timeout 3m
+	@$(MAKE) --no-print-directory model-version
+
+model-version: ## Show the model version the pods run and the one "make deploy" would release
+	@running=$$($(KUBECTL) -n embedding get deployment $(RELEASE) \
+		-o jsonpath='{.spec.template.metadata.labels.model-version}'); \
+	champion=$$(uv run python -m embedding_service.pipeline.released_version); \
+	echo "The pods run version $$running. \"champion\" in the registry is version $$champion."; \
+	if test "$$running" != "$$champion"; then \
+		echo "They differ: the next \"make deploy\" releases version $$champion."; \
+		echo "To stay on version $$running: make promote VERSION=$$running"; \
+	fi
 
 # The Service has an address inside the cluster only. This opens a tunnel
 # from the laptop to it through the API server: good for a look, not a way to
