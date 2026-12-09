@@ -1764,6 +1764,9 @@ Found by running it:
 - A run that is killed leaves its lock object behind, and every later run
   stops with the same error. `terraform force-unlock <ID>` removes it; the ID
   is in the error message. Not tried here.
+- Versioning keeps every deleted lock object as an old version (273 bytes
+  each; five after an evening of work). A bucket that is used for years needs
+  a lifecycle rule that removes old versions of the lock, not of the state.
 
 Not done:
 
@@ -1801,6 +1804,36 @@ The registry is part of an image's name:
 | Every pushed image is scanned | Known vulnerabilities in the packages of the operating system are reported by the registry |
 | The image is pushed as the laptop built it, for `linux/arm64` | The nodes will be arm64 machines, so one build serves both. A cluster with x86_64 nodes needs a second build (`docker build --platform linux/amd64`) |
 | `force_delete = true` | `terraform destroy` removes the repository with its images. In production: `false` |
+
+Tried, with the repository created and the image of commit `540aa65` pushed:
+
+| Tried | Result |
+|---|---|
+| The settings of the repository, read back from AWS | Tags `IMMUTABLE`, scan on push `true`, encryption `AES256` |
+| What one push left in the repository | Three entries. The tag names an index; the index names the image for `linux/arm64` (0.59 GB compressed) and a small record of how the image was built (the provenance attestation that docker adds) |
+| The scan | Finished 34 seconds after the push: 15 high, 11 medium and 3 low findings, all in packages of the operating system (openssl, glibc, util-linux, dpkg, shadow, libzstd). The result belongs to the `linux/arm64` image, not to the index the tag names |
+| The same image pushed to the same tag again | Accepted: every layer `already exists`, the digest is the same. Nothing changes, so the rule is not broken |
+| A different image pushed to the same tag | Refused: `The image tag '540aa65' already exists in the 'embedding-service' repository and cannot be overwritten because the tag is immutable.` |
+| The same commit built a second time, pushed to the same tag | Refused as well. The second build has another digest (`92edea6…` instead of `d1c1599…`) |
+| The repository after the two refused pushes | The tag still names the first build. Three manifests of the refused pushes are left without a tag |
+| The state in the bucket after `make tf-apply` | One object, `embedding-service/terraform.tfstate`, 2 KB |
+
+Found by running it:
+
+- The same commit does not give the same image twice. The image for
+  `linux/arm64` was identical in both builds (the registry already had it);
+  what differed was the provenance record, and with it the index. A tag is
+  therefore pushed once, by one build, and a pipeline that runs twice for one
+  commit must take the existing image instead of building again.
+- The registry compares content, not names: pushing the same bytes again is
+  allowed, anything else under an existing tag is not.
+- A refused push is not undone. Its layers and manifests are uploaded first
+  and the tag is refused last, so they stay in the repository without a tag
+  until a lifecycle rule or a person deletes them.
+- The scan found nothing that the project's own tests could find: the
+  findings are in the base image. The fix is a newer base image and a new
+  build, and somebody has to read the result, since a scan stops nothing by
+  itself.
 
 Not done:
 
