@@ -1,6 +1,6 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
 	cluster cluster-registry cluster-load deploy rollback model-version forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp cluster-delete \
-	lint format test check
+	tf-init tf-plan tf-apply tf-destroy image-push lint format test check
 
 help: ## Show the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
@@ -239,6 +239,59 @@ loadtest-ramp: loadtest ## Grow the traffic from START to PEAK requests per seco
 cluster-delete: ## Delete the local cluster and everything in it
 	kind delete cluster --name $(CLUSTER)
 
+# ---- AWS (stage 4)
+#
+# Terraform and the AWS CLI take their credentials from the environment:
+#   export AWS_PROFILE=<your profile>    (and "aws sso login" if it uses SSO)
+# Nothing in this file names a profile or an account.
+TF = terraform -chdir=infra/terraform
+
+# The account the credentials belong to; empty when there are none.
+AWS_ACCOUNT = $(shell aws sts get-caller-identity --query Account --output text 2>/dev/null)
+
+# The bucket is created by infra/terraform/bootstrap, which builds the same
+# name; change both together.
+TF_STATE_BUCKET = embedding-service-tfstate-$(AWS_ACCOUNT)
+
+# Needed once per checkout, and again when the providers or the backend
+# change. It downloads the providers and tells Terraform where the state is.
+tf-init: ## Connect the Terraform project to its state in S3
+	@test -n "$(AWS_ACCOUNT)" || { echo 'No AWS credentials: set AWS_PROFILE, then run "aws sso login".'; exit 1; }
+	$(TF) init -backend-config="bucket=$(TF_STATE_BUCKET)"
+
+tf-plan: ## Show what Terraform would change in AWS (changes nothing)
+	$(TF) plan
+
+# Terraform shows the plan again and waits for "yes" before it does anything.
+tf-apply: ## Create or change the AWS resources (asks before it does)
+	$(TF) apply
+
+tf-destroy: ## Delete every AWS resource of the main configuration (asks before it does)
+	$(TF) destroy
+
+# The address of the repository comes from Terraform, which created it:
+# <account>.dkr.ecr.<region>.amazonaws.com/embedding-service. The part before
+# the "/" is the registry that docker signs in to.
+ECR_REPOSITORY = $(shell $(TF) output -raw ecr_repository_url 2>/dev/null)
+ECR_REGISTRY = $(firstword $(subst /, ,$(ECR_REPOSITORY)))
+ECR_REGION = $(shell $(TF) output -raw region 2>/dev/null)
+
+# The image is the one "make image" built, under a second name: a registry
+# is part of an image's name, and "docker push" sends an image to the
+# registry its name says.
+#
+# Only an image built from a commit is pushed. A "-dirty-" tag names changes
+# that exist on one laptop only, and the registry is what the cluster runs.
+#
+# The password for the registry is a token that AWS makes from the current
+# credentials; it is valid for 12 hours and is piped to docker, never shown.
+image-push: ## Push the image of this commit to the registry on AWS (ECR)
+	@test -n "$(ECR_REPOSITORY)" || { echo 'No repository address: sign in to AWS, then run "make tf-init" and "make tf-apply".'; exit 1; }
+	@case "$(IMAGE_TAG)" in *-dirty-*) echo 'The working tree has uncommitted changes ($(IMAGE_TAG)). Commit first, then "make image image-push".'; exit 1;; esac
+	aws ecr get-login-password --region $(ECR_REGION) | docker login --username AWS --password-stdin $(ECR_REGISTRY)
+	docker tag $(IMAGE) $(ECR_REPOSITORY):$(IMAGE_TAG)
+	docker push $(ECR_REPOSITORY):$(IMAGE_TAG)
+
 lint: ## Lint with ruff
 	uv run ruff check .
 
@@ -255,3 +308,4 @@ check: ## Everything that must pass before a push
 	helm lint $(CHART) --set image.tag=lint --set-string model.version=1 \
 		--set metrics.serviceMonitor.enabled=true --set metrics.prometheusRule.enabled=true \
 		--set autoscaling.enabled=true --quiet
+	terraform fmt -check -recursive infra/terraform

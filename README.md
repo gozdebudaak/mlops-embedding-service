@@ -47,9 +47,8 @@ product catalog -> batch embedding job -+
 | [kind](https://kind.sigs.k8s.io/) | Local Kubernetes cluster (`brew install kind`) | 0.33 |
 | kubectl | Talking to the cluster (comes with Docker Desktop) | 1.36 |
 | [Helm](https://helm.sh/) | Installing the service into the cluster (`brew install helm`) | 4.3 |
-
-Later stages also need Terraform and the AWS CLI; they are listed here when
-they are first used.
+| [Terraform](https://developer.hashicorp.com/terraform) | Creating and deleting the AWS resources (stage 4 only) | 1.16 |
+| [AWS CLI](https://aws.amazon.com/cli/) | Signing in to AWS, pushing the image (stage 4 only) | 2.36 |
 
 ## Setup
 
@@ -1698,6 +1697,120 @@ Not done:
 - A check in `make deploy` that warns when it is about to release a version
   that was rolled back.
 
+## AWS
+
+Stage 4 moves the service from the laptop to AWS. What only works on a laptop
+is replaced:
+
+| On the laptop | On AWS |
+|---|---|
+| The cluster is made by kind | EKS, described with Terraform |
+| The image is copied to the nodes (`make cluster-load`) | The nodes pull it from a registry (ECR) |
+| The model artifacts come from the MLflow server on the laptop | The pods read them from a bucket (S3) |
+| A pod needs no identity | A pod gets an AWS identity through its ServiceAccount (IRSA) |
+
+The image, the chart, the alerts and the load test stay as they are. The
+steps are ordered so that the cluster, the part that costs money by the hour,
+is created last and deleted first.
+
+### Terraform and its state
+
+```bash
+export AWS_PROFILE=<your profile>                  # credentials come from the environment
+aws sso login                                      # if the profile uses SSO
+
+terraform -chdir=infra/terraform/bootstrap init    # once per AWS account:
+terraform -chdir=infra/terraform/bootstrap apply   #   the bucket for the state
+make tf-init                                       # once per checkout
+make tf-plan                                       # what would change; changes nothing
+```
+
+Terraform keeps a record of what it has created, the state: for every
+resource in the files, the ID of the real thing in AWS and its attributes. A
+plan is the difference between the files, the state and what AWS reports.
+Without the state Terraform does not know that a bucket in the account is the
+one from its files, and would try to create it again.
+
+| Decision | Why |
+|---|---|
+| The state is an object in an S3 bucket, not a file on the laptop | A file on one laptop is gone with the laptop, and a second person or a pipeline cannot work with it |
+| A lock object next to the state (`use_lockfile`) | Two runs at the same time would read the same state and write over each other's result. The second run finds the lock and stops |
+| The bucket keeps old versions | Every write replaces the whole state. A state that was damaged can be taken back to the version before |
+| Public access to the bucket is blocked | The state holds every attribute of every resource, a password included when a resource has one |
+| The bucket has a configuration of its own (`infra/terraform/bootstrap`), with its state in a local file | The main configuration cannot create the bucket that its own state is in |
+| The name of the bucket contains the account ID and is in no file | Bucket names are unique across all AWS accounts. `make tf-init` asks AWS for the account and passes the name to `terraform init` |
+| `.terraform.lock.hcl` is in git, `.terraform/` is not | The lock file pins the version and the checksums of the provider, as `uv.lock` does for the Python packages. The folder holds the downloaded provider (about 740 MB) |
+| Credentials come from the environment | No profile, key or account is written in the repository |
+| Every resource carries the tags `Project` and `ManagedBy` | Set once on the provider. They say on the bill and in the console what a resource belongs to, and the last step uses them to find anything left behind |
+
+Tried, with the bucket created (the `apply` of the bootstrap configuration:
+3 resources, a few seconds):
+
+| Tried | Result |
+|---|---|
+| The settings of the bucket, read back from AWS | Versioning `Enabled`, all four public access settings `true`, both tags, encryption `AES256` (the default of S3; there is no setting for it in the files) |
+| A search for resources with the tag `Project` | Returns the bucket. The same search is the check of the last step |
+| `make tf-init`, then `make tf-plan` | Backend `s3` configured; `No changes`. The bucket is still empty: a plan reads the state and writes nothing, and there is no state before the first apply |
+| Three plans started at the same moment | One ran. Two stopped with `Error acquiring the state lock` (S3 answered `412 PreconditionFailed`); the message names who holds the lock, since when and for which operation |
+| The bucket, listed about three times a second while they ran | The object `embedding-service/terraform.tfstate.tflock` was there in one sample of 40 and gone afterwards |
+
+Found by running it:
+
+- The lock is a conditional write: "create this object only if it does not
+  exist". S3 decides, not the laptop, so it also holds between runs on
+  different machines.
+- A plan takes the lock as well, not only an apply. With `-lock-timeout=1m`
+  a run waits for the lock instead of stopping at once.
+- A run that is killed leaves its lock object behind, and every later run
+  stops with the same error. `terraform force-unlock <ID>` removes it; the ID
+  is in the error message. Not tried here.
+
+Not done:
+
+- A role of its own for Terraform, with only the rights these files need.
+  The runs here use the administrator role of the person who runs them.
+- The state of the bootstrap configuration in the bucket as well. It is a
+  local file; it describes one bucket.
+- A pipeline that shows the plan on every pull request and applies after the
+  merge, so that nobody applies from a laptop.
+
+### Image registry
+
+```bash
+make tf-apply            # create the repository (Terraform asks first)
+make image image-push    # build the image of this commit and push it
+```
+
+In the local cluster the image was copied to the nodes by hand
+(`make cluster-load`). Nodes on AWS are created and replaced by AWS, and a
+new node starts empty: it pulls the image by its name from a registry. ECR is
+the registry of the AWS account; `infra/terraform/ecr.tf` creates one
+repository in it, `embedding-service`.
+
+The registry is part of an image's name:
+`<account>.dkr.ecr.<region>.amazonaws.com/embedding-service:<tag>`.
+`docker push` sends an image to the registry its name says, so
+`make image-push` gives the local image that second name and pushes it.
+
+| Decision | Why |
+|---|---|
+| Tags are immutable in the repository | A tag that can be overwritten lets two pods of "the same image" run different code (see [Image tags](#image-tags)). Locally the Makefile keeps the rule; here the registry refuses a second push of a tag |
+| Only an image built from a commit is pushed | `make image-push` stops on a `-dirty-` tag. Such an image exists on one laptop only, and the registry is what the cluster runs |
+| The address of the repository is an output of Terraform, read by the Makefile | Account and region are written nowhere a second time |
+| docker signs in with a token made from the AWS credentials | There is no password of the registry to store or to leak. The token is valid for 12 hours and is piped to docker, never shown |
+| Every pushed image is scanned | Known vulnerabilities in the packages of the operating system are reported by the registry |
+| The image is pushed as the laptop built it, for `linux/arm64` | The nodes will be arm64 machines, so one build serves both. A cluster with x86_64 nodes needs a second build (`docker build --platform linux/amd64`) |
+| `force_delete = true` | `terraform destroy` removes the repository with its images. In production: `false` |
+
+Not done:
+
+- A rule that deletes old images (a lifecycle policy). Every push stays and is
+  paid for until the repository is deleted.
+- A pipeline that builds and pushes. Here the image comes from a laptop.
+- An image for both CPU architectures under one tag.
+- A scan of the Python packages (the scan used here covers the operating
+  system), and a signature on the image.
+
 ## Project layout
 
 ```
@@ -1716,6 +1829,13 @@ loadtest/
   common.js                    What the scripts share: the request, the sample texts
   constant-rate.js             k6 script: a fixed number of requests per second
   ramp.js                      k6 script: traffic that grows, stays high and falls again
+infra/terraform/               The AWS resources, described with Terraform
+  bootstrap/main.tf            The bucket that holds the Terraform state (applied once per account)
+  versions.tf                  Terraform and provider versions; where the state is kept
+  providers.tf                 Region, and the tags every resource gets
+  variables.tf                 Settings
+  ecr.tf                       The image repository
+  outputs.tf                   What Terraform created, for the Makefile to read
 charts/embedding-service/      Helm chart of the inference service
   Chart.yaml                   Name and version of the chart
   values.yaml                  The settings and their defaults
