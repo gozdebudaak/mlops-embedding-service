@@ -58,3 +58,30 @@ def test_load_catalog_rejects_a_different_number_of_products(stored_catalog):
     PRODUCTS.head(3).to_parquet(stored_catalog / "products.parquet", index=False)
     with pytest.raises(RuntimeError, match="disagree"):
         load_catalog("run-1")
+
+
+@pytest.fixture
+def catalog_in_store(monkeypatch, fake_s3, published):
+    """The service is pointed at the store, where version 3 is published."""
+    monkeypatch.setattr(catalog_module, "released_location", lambda: published)
+    monkeypatch.setattr(catalog_module, "s3_client", lambda: fake_s3)
+
+    def no_registry() -> None:
+        raise AssertionError("the registry was called")
+
+    monkeypatch.setattr(catalog_module, "connect", no_registry)
+    return published
+
+
+def test_with_a_model_store_the_catalog_comes_from_the_release(catalog_in_store, fake_s3):
+    catalog = load_catalog("run-1")
+
+    assert catalog.run_id == "run-1"
+    assert np.array_equal(catalog.vectors, VECTORS)
+    assert catalog.products["product_id"].tolist() == ["a", "b", "c", "d"]
+    assert all("/catalog/" in key for key in fake_s3.downloads)
+
+
+def test_a_release_with_the_catalog_of_another_run_is_refused(catalog_in_store):
+    with pytest.raises(RuntimeError, match="holds the catalog of run run-1"):
+        load_catalog("run-2")

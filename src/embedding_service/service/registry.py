@@ -1,9 +1,16 @@
-"""Loads the released classifier from the MLflow model registry."""
+"""Loads the released classifier: from the model store, or from the MLflow registry.
+
+With MODEL_STORE set (an address in S3) the classifier comes from the folder
+of its version in the bucket, and the registry is never called. Without it
+the registry is asked, as on a laptop next to "make mlflow-ui".
+"""
 
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import mlflow.sklearn
@@ -12,14 +19,16 @@ from mlflow import MlflowClient
 
 from embedding_service.config import load_params
 from embedding_service.embedder import Embedder
+from embedding_service.release import (
+    CLASSIFIER_PART,
+    MODEL_VERSION_ENV,
+    ReleaseLocation,
+    fetch_release,
+    released_location,
+    s3_client,
+)
 from embedding_service.text import TEXT_TEMPLATE_VERSION
 from embedding_service.tracking import CHAMPION_ALIAS, connect
-
-# A version number of the registered model. When it is set, the service loads
-# exactly that version and does not read the alias. The Helm chart sets it, so
-# that which model runs is part of the release and not decided by each pod at
-# the moment it happens to start.
-MODEL_VERSION_ENV = "MODEL_VERSION"
 
 
 @dataclass(frozen=True)
@@ -48,6 +57,10 @@ def load_classifier(alias: str = CHAMPION_ALIAS, version: str | None = None) -> 
     exactly that version is loaded. Without one, the alias is resolved to a
     version number once, and that version is loaded.
     """
+    location = released_location(version)
+    if location is not None:
+        return load_released_classifier(location)
+
     name = load_params().mlflow.registered_model_name
     connect()
     client = MlflowClient()
@@ -64,6 +77,25 @@ def load_classifier(alias: str = CHAMPION_ALIAS, version: str | None = None) -> 
         version=str(record.version),
         loaded_from_alias=loaded_from_alias,
         tags=dict(record.tags),
+        model=model,
+    )
+
+
+def load_released_classifier(location: ReleaseLocation) -> LoadedClassifier:
+    """Load the classifier of one version from its folder in the model store.
+
+    The folder holds the model as MLflow saved it, so the same function reads
+    it; only the place it is read from differs. The tags of the version come
+    from release.json, where the publish step wrote them.
+    """
+    with tempfile.TemporaryDirectory() as workdir:
+        manifest = fetch_release(s3_client(), location, Path(workdir), part=CLASSIFIER_PART)
+        model = mlflow.sklearn.load_model(str(Path(workdir) / CLASSIFIER_PART))
+    return LoadedClassifier(
+        name=location.name,
+        version=location.version,
+        loaded_from_alias=None,
+        tags=dict(manifest["tags"]),
         model=model,
     )
 

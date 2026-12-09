@@ -1,6 +1,6 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
 	cluster cluster-registry cluster-load deploy rollback model-version forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp cluster-delete \
-	tf-init tf-plan tf-apply tf-destroy image-push lint format test check
+	tf-init tf-plan tf-apply tf-destroy image-push publish serve-released lint format test check
 
 help: ## Show the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
@@ -291,6 +291,29 @@ image-push: ## Push the image of this commit to the registry on AWS (ECR)
 	aws ecr get-login-password --region $(ECR_REGION) | docker login --username AWS --password-stdin $(ECR_REGISTRY)
 	docker tag $(IMAGE) $(ECR_REPOSITORY):$(IMAGE_TAG)
 	docker push $(ECR_REPOSITORY):$(IMAGE_TAG)
+
+# The bucket of the released models, also from Terraform. A model version is
+# one folder in it: releases/<model name>/<version>/.
+MODEL_BUCKET = $(shell $(TF) output -raw model_bucket 2>/dev/null)
+MODEL_STORE = s3://$(MODEL_BUCKET)/releases
+
+# The registry stays on the laptop; the cluster never calls it. Publishing
+# copies one version out of it: the classifier, the catalog it was trained on
+# and a list of the files with their checksums. A version is published once;
+# running this again for the same version changes nothing.
+publish: ## Copy a model version from the registry to S3: the champion, or VERSION=4 (needs "make mlflow-ui")
+	@test -n "$(MODEL_BUCKET)" || { echo 'No model bucket: sign in to AWS, then run "make tf-init" and "make tf-apply".'; exit 1; }
+	uv run python -m embedding_service.pipeline.publish --store $(MODEL_STORE) $(if $(VERSION),--version $(VERSION))
+
+# The same service as "make serve", started the way a pod on AWS starts it:
+# with the address of the store and a version number, and without a registry.
+# The version is named here and not looked up, because looking it up is the
+# one thing that needs the registry.
+serve-released: ## Run the service with a model from S3, no registry: make serve-released VERSION=3
+	@test -n "$(VERSION)" || { echo 'Name the version: make serve-released VERSION=3'; exit 1; }
+	@test -n "$(MODEL_BUCKET)" || { echo 'No model bucket: sign in to AWS, then run "make tf-init" and "make tf-apply".'; exit 1; }
+	MODEL_STORE=$(MODEL_STORE) MODEL_VERSION=$(VERSION) \
+		uv run uvicorn embedding_service.service.app:app --host 127.0.0.1 --port 8000
 
 lint: ## Lint with ruff
 	uv run ruff check .

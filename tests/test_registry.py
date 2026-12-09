@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from embedding_service.service import registry
@@ -60,3 +62,43 @@ def test_an_empty_setting_counts_as_not_pinned(
     monkeypatch.setenv(registry.MODEL_VERSION_ENV, "")
 
     assert registry.load_classifier().loaded_from_alias == "champion"
+
+
+class NoRegistry:
+    """Stands in for the MLflow client where the registry must not be called."""
+
+    def __init__(self) -> None:
+        raise AssertionError("the registry was called")
+
+
+@pytest.fixture
+def model_store(monkeypatch: pytest.MonkeyPatch, fake_s3, published) -> None:
+    """The service is pointed at the store, where version 3 is published."""
+    monkeypatch.setenv(registry.MODEL_VERSION_ENV, "3")
+    monkeypatch.setattr(registry, "released_location", lambda version=None: published)
+    monkeypatch.setattr(registry, "s3_client", lambda: fake_s3)
+    monkeypatch.setattr(registry, "MlflowClient", NoRegistry)
+    monkeypatch.setattr(
+        registry.mlflow.sklearn,
+        "load_model",
+        lambda folder: sorted(path.name for path in Path(folder).iterdir()),
+    )
+
+
+def test_with_a_model_store_the_registry_is_not_called(model_store) -> None:
+    loaded = registry.load_classifier()
+
+    assert loaded.version == "3"
+    assert loaded.loaded_from_alias is None
+    assert loaded.tags == {"catalog_run_id": "run-1"}
+    # The model is read from the downloaded folder of the classifier.
+    assert loaded.model == ["MLmodel", "model.skops"]
+
+
+def test_only_the_classifier_is_downloaded_for_the_classifier(model_store, fake_s3) -> None:
+    registry.load_classifier()
+
+    assert sorted(fake_s3.downloads) == [
+        "releases/classifier/3/classifier/MLmodel",
+        "releases/classifier/3/classifier/model.skops",
+    ]

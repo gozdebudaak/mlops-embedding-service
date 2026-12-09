@@ -7,6 +7,11 @@ output "region" {
   value       = var.region
 }
 
+output "model_bucket" {
+  description = "Name of the bucket that holds the released models"
+  value       = aws_s3_bucket.models.bucket
+}
+
 output "ecr_repository_url" {
   description = "Address of the image repository: <account>.dkr.ecr.<region>.amazonaws.com/embedding-service"
   value       = aws_ecr_repository.service.repository_url

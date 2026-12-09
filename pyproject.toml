@@ -11,6 +11,8 @@ requires-python = ">=3.12,<3.13"
 # client (registry lookups, artifact downloads) without the tracking server,
 # the UI and the database layer.
 dependencies = [
+    # The AWS client: on AWS the service reads the released model from S3.
+    "boto3>=1.44.22",
     "fastapi>=0.165.1",
     "mlflow-skinny>=3.18.0",
     "numpy>=2.5.5",

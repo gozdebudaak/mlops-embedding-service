@@ -1844,6 +1844,100 @@ Not done:
 - A scan of the Python packages (the scan used here covers the operating
   system), and a signature on the image.
 
+### Released models
+
+```bash
+make tf-apply                    # create the bucket (Terraform asks first)
+make mlflow-ui                   # the registry, in another terminal
+make publish                     # copy the champion version to the bucket
+make serve-released VERSION=3    # the service, from the bucket, without a registry
+```
+
+In the local cluster a pod asked the MLflow server on the laptop for its
+classifier and its catalog. A pod on AWS cannot reach a laptop, and it should
+not need a registry to start at all: a registry that is down would then stop
+every new pod, in the middle of a scale-out or a rollout.
+
+So the registry stays where models are built, compared and promoted, and a
+version that is released is copied out of it. `make publish` writes one
+folder per version into a bucket (`infra/terraform/s3.tf`):
+
+```
+releases/product-category-classifier/3/
+  release.json      The tags of the version; every file with its size and SHA-256
+  classifier/       The model folder, as MLflow saved it
+  catalog/          The vectors, the products and the manifest of the batch run
+```
+
+With `MODEL_STORE` set to the address of the bucket, the service reads the
+folder of `MODEL_VERSION` at startup and never calls the registry. Without
+it, it asks the registry as before.
+
+| Decision | Why |
+|---|---|
+| The pods read a bucket, not a registry | Starting a pod depends on S3 alone. The registry can be down, upgraded or moved without an effect on the running service |
+| One folder holds the classifier and the catalog it was trained on | They are released as one unit (see [Releasing a model version](#releasing-a-model-version)). A pod cannot combine the classifier of one version with the catalog of another |
+| `release.json` is written last, and only if it does not exist | A folder that has it is complete: a publish that failed half way left no release. The write is conditional (`If-None-Match`), the mechanism of the Terraform state lock: of two publishes at the same moment, S3 lets one through |
+| A version is published once | Publishing the same files again does nothing and succeeds, so a pipeline may run twice. Other files under an existing version are refused. The same rule as for image tags, kept here by the publish step |
+| The service checks every file against `release.json` | A file that was changed in the bucket stops the start. No model is better than a model nobody released |
+| The bucket has no alias; the pods need a version number | Which version runs is decided once, by the deploy, and is part of the release. A pod that starts next week gets the version of its release, not the champion of that day |
+| The service and the publish step take their AWS credentials from the environment | A profile on the laptop, the role of the service account in a pod. The code is the same and holds no key |
+| Versioning on the bucket, and no public access | A file that is overwritten or deleted by mistake can be brought back |
+
+Tried before the bucket exists, with a folder on the laptop in place of S3
+(the registry on another port, version 3, the champion):
+
+| Tried | Result |
+|---|---|
+| Publish | 10 files, 32.6 MB: the vectors are 30.7 MB, the products 1.6 MB, the classifier 0.1 MB |
+| Publish again | Nothing written, no error |
+| The registry stopped, then the service started from the folder | Ready in 1.2 seconds. `/predict` answers exactly as the service that loaded from the registry; `/info` names the same version and the same catalog run |
+| One byte added to `model.skops` in the folder | The service does not start: `classifier/model.skops does not match release.json` |
+| Version 9, which was never published | The service does not start: `No release at s3://…/9: publish the version first` |
+| `MODEL_STORE` without `MODEL_VERSION` | The service does not start: `MODEL_STORE is set, so MODEL_VERSION is required` |
+| `terraform plan` | 3 to add: the bucket, its versioning, its public access block |
+| The image with the AWS client in it (`boto3`) | Builds and imports; 0.06 GB larger |
+
+Tried with the bucket created and version 3 published to it:
+
+| Tried | Result |
+|---|---|
+| The settings of the bucket, read back from AWS | Versioning `Enabled`, all four public access settings `true`, encryption `AES256` |
+| `make publish` | 10 files and `release.json`, 32.6 MB, 24 seconds from a home connection; 20 of them for the vectors |
+| The registry stopped, then `make serve-released VERSION=3` | Ready after 20 seconds: classifier 3.0 s, catalog 15.8 s. `/info` names version 3, loaded by number |
+| `/predict` of that service | The same answer, to the last digit, as the service that loaded from the registry |
+| The release downloaded and verified three more times | 16.2, 12.4 and 12.9 seconds |
+| A second `release.json` for version 3, written "only if absent" | Refused by S3: `412 PreconditionFailed`. The object still has one version |
+| The service asked for version 4, which is registered but not published | Stops after 0.3 seconds: `No release at s3://…/4: publish the version first` |
+
+Found by running it:
+
+- From a laptop, almost all of the start is the download of the vectors: 31 MB
+  from Frankfurt at 2 to 3 MB a second. A pod in the same region as the
+  bucket has a much faster line; how long it takes there is measured when the
+  service runs on the cluster. The startup probe of the chart gives a pod 60
+  seconds.
+- The download is part of every pod start, so it is part of how fast the
+  service scales out. A catalog of gigabytes would need another answer: a
+  volume that is filled once per node, or a search service of its own.
+- A version that is not published fails fast and with a message that says
+  what to do. In a rollout the new pod never gets ready, the old pods keep
+  serving (`maxUnavailable: 0`), and `make deploy` takes the release back
+  when its wait runs out.
+
+Not done:
+
+- A file upload cannot be made conditional on the whole release. Two
+  publishes of one version with different files, started in the same second,
+  would both upload before one is refused, and the folder would hold a mix.
+  The reader then refuses it, and versioning has the old files. It needs two
+  registries that disagree about a version number.
+- Encryption with a key of our own (KMS). The bucket uses the encryption S3
+  applies by default.
+- A rule that removes releases nobody runs any more.
+- The registry itself on AWS (a server, a database, its own bucket). Here it
+  stays on the laptop, and the bucket holds only what was released.
+
 ## Project layout
 
 ```
@@ -1868,6 +1962,7 @@ infra/terraform/               The AWS resources, described with Terraform
   providers.tf                 Region, and the tags every resource gets
   variables.tf                 Settings
   ecr.tf                       The image repository
+  s3.tf                        The bucket of the released models
   outputs.tf                   What Terraform created, for the Makefile to read
 charts/embedding-service/      Helm chart of the inference service
   Chart.yaml                   Name and version of the chart
@@ -1888,6 +1983,7 @@ src/embedding_service/
   embedder.py                  Loads and calls the embedding model (batch job and service)
   lineage.py                   Hashes, git state, library versions
   parity.py                    Compares vectors of a running service with the catalog
+  release.py                   A released model version as a folder in S3: its layout, writing it, reading and verifying it
   tracking.py                  MLflow connection settings, alias names
   pipeline/
     prepare_data.py            Step 1
@@ -1895,13 +1991,14 @@ src/embedding_service/
     train_classifier.py        Step 3
     promote.py                 Step 4
     released_version.py        Prints the version "champion" points to (used by "make deploy")
+    publish.py                 Copies a model version from the registry to S3 (used by "make publish")
   service/
     __init__.py                Limits library thread pools before they are loaded
     app.py                     FastAPI application: startup, endpoints
-    catalog.py                 Catalog vectors in memory, similarity search
+    catalog.py                 Catalog vectors in memory (from S3 or from the registry), similarity search
     connections.py             Ends connections that have been open long enough, so that new pods get traffic
     metrics.py                 Prometheus metrics of the service
-    registry.py                Loads the classifier (pinned version or alias), checks it matches the service
+    registry.py                Loads the classifier (from S3, or from the registry by version or alias), checks it matches the service
     schemas.py                 Request and response bodies
 tests/                         Unit tests (no network, no model download)
 ```
