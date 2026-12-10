@@ -1,6 +1,7 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
 	cluster cluster-registry cluster-load deploy rollback model-version forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp undeploy cluster-delete \
-	aws-credentials tf-init tf-plan tf-apply tf-destroy aws-leftovers eks-kubeconfig image-push publish serve-released lint format test check
+	aws-credentials tf-init tf-plan tf-apply tf-destroy aws-leftovers eks-kubeconfig image-push publish serve-released \
+	dbx-credentials dbx-products dbx-probe dbx-embed dbx-parity dbx-train dbx-promote dbx-model dbx-validate dbx-plan dbx-deploy dbx-run dbx-results dbx-sql benchmark dbx-benchmark lint format test check
 
 help: ## Show the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
@@ -425,6 +426,76 @@ serve-released: aws-credentials ## Run the service with a model from S3, no regi
 	@test -n "$(MODEL_BUCKET)" || { echo 'Terraform knows no model bucket: run "make tf-init", then "make tf-apply".'; exit 1; }
 	MODEL_STORE=$(MODEL_STORE) MODEL_VERSION=$(VERSION) \
 		uv run uvicorn embedding_service.service.app:app --host 127.0.0.1 --port 8000
+
+# Databricks: which workspace and which sign-in comes from a CLI profile, as
+# AWS_PROFILE does for AWS. The profile holds no token (see README, "Setup").
+DATABRICKS_PROFILE ?= embedding-service
+# SCHEMA names a schema other than the one of params.yaml, as a target of the
+# bundle has one of its own: make dbx-products SCHEMA=embedding_service_dev
+SCHEMA ?=
+DBX = DATABRICKS_CONFIG_PROFILE=$(DATABRICKS_PROFILE) $(if $(SCHEMA),EMBEDDING_SERVICE_SCHEMA=$(SCHEMA)) uv run python -m
+
+dbx-credentials:
+	@databricks current-user me --profile $(DATABRICKS_PROFILE) >/dev/null 2>&1 || { echo 'No Databricks session: run "databricks auth login --profile $(DATABRICKS_PROFILE)".'; exit 1; }
+
+dbx-products: dbx-credentials ## Load data/products.parquet into the Delta table in Unity Catalog (same content: no new version)
+	$(DBX) embedding_service.pipeline.products_table
+
+dbx-probe: dbx-credentials ## Run jobs/probe.py once on serverless compute: machine, libraries, reachable hosts
+	@$(DBX) embedding_service.pipeline.probe_compute
+
+dbx-embed: dbx-credentials ## Run the embedding job once on serverless compute (same input: nothing is embedded again; VERIFY=1 compares a sample with the stored vectors)
+	@$(DBX) embedding_service.pipeline.embed_on_databricks $(if $(VERIFY),--verify)
+
+dbx-train: dbx-credentials ## Train the classifier once on serverless compute and register it in Unity Catalog (same input: no new version)
+	@$(DBX) embedding_service.pipeline.train_on_databricks
+
+dbx-promote: dbx-credentials ## Point "champion" at the candidate version in Unity Catalog, or at VERSION
+	@$(DBX) embedding_service.pipeline.promote_on_databricks $(if $(VERSION),--version $(VERSION))
+
+dbx-model: dbx-credentials ## Show the versions of the model in Unity Catalog and its aliases
+	@$(DBX) embedding_service.pipeline.promote_on_databricks --show
+
+# The bundle: databricks.yml deployed with the CLI. The workspace comes from
+# the profile; whether the tree was clean at deploy time goes onto the model.
+# BUNDLE_TARGET picks the target: dev (a schema of its own, a sample of the
+# products) or prod: make dbx-plan BUNDLE_TARGET=prod
+BUNDLE_TARGET ?= dev
+GIT_DIRTY = $(shell test -z "$$(git status --porcelain)" && echo false || echo true)
+BUNDLE = DATABRICKS_CONFIG_PROFILE=$(DATABRICKS_PROFILE) databricks bundle
+BUNDLE_FLAGS = --target $(BUNDLE_TARGET) --var="git_dirty=$(GIT_DIRTY)"
+
+dbx-validate: dbx-credentials ## Check databricks.yml against the workspace (deploys nothing; a first check of a target leaves an empty folder)
+	@$(BUNDLE) validate $(BUNDLE_FLAGS)
+
+dbx-plan: dbx-credentials ## Show what "make dbx-deploy" would create, change or delete (deploys nothing; a first plan of a target leaves empty folders)
+	@$(BUNDLE) plan $(BUNDLE_FLAGS)
+
+dbx-deploy: dbx-credentials ## Copy the code to the workspace and create or update the pipeline job
+	@$(BUNDLE) deploy $(BUNDLE_FLAGS)
+
+dbx-results: dbx-credentials ## Print what each task of the pipeline job did in its last run, whoever or whatever started it
+	@$(DBX) embedding_service.pipeline.pipeline_results --target $(BUNDLE_TARGET)
+
+dbx-run: dbx-credentials ## Run the deployed pipeline job now, wait, and print what each task did
+	@$(BUNDLE) run pipeline $(BUNDLE_FLAGS)
+	@$(DBX) embedding_service.pipeline.pipeline_results --target $(BUNDLE_TARGET)
+
+benchmark: ## Measure how fast this machine embeds 500 products with 1, 2, 4 ... threads
+	@uv run python -m embedding_service.benchmark
+
+dbx-benchmark: dbx-credentials ## Measure the same on serverless compute (one run, writes to no table) and compare with the laptop
+	@$(DBX) embedding_service.pipeline.benchmark_on_databricks
+
+dbx-parity: dbx-credentials ## Compare the vectors made on Databricks with the ones made on the laptop (needs "make embed")
+	@test -f artifacts/catalog/embeddings.npy || { echo 'No vectors from the laptop: run "make embed" (needs "make mlflow-ui").'; exit 1; }
+	@$(DBX) embedding_service.pipeline.compare_embeddings
+
+# The statement reaches the program through the environment, not through the
+# shell, so quotes inside it need no escaping.
+dbx-sql: export SQL_STATEMENT = $(Q)
+dbx-sql: dbx-credentials ## Run one SQL statement on the SQL warehouse: make dbx-sql Q="SELECT 1"
+	@$(DBX) embedding_service.lakehouse
 
 lint: ## Lint with ruff
 	uv run ruff check .

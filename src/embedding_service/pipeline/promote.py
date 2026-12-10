@@ -29,29 +29,37 @@ def current_version(client: MlflowClient, name: str, alias: str) -> str | None:
         return None
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--version",
-        help=f"Version to promote. Default: the version with the '{CANDIDATE_ALIAS}' alias.",
-    )
-    args = parser.parse_args()
-
-    params = load_params().mlflow
-    configure_mlflow(params.experiment_name)
-    client = MlflowClient()
-    name = params.registered_model_name
-
-    version = args.version or current_version(client, name, CANDIDATE_ALIAS)
+def promote(
+    client: MlflowClient, name: str, version: str | None = None, command: str = "make promote"
+) -> str:
+    """Point "champion" at a version (default: the candidate); say what changed."""
+    version = version or current_version(client, name, CANDIDATE_ALIAS)
     if version is None:
         raise SystemExit(f"No '{CANDIDATE_ALIAS}' version of {name}; pass --version.")
     client.get_model_version(name, version)  # fails if the version does not exist
 
     previous = current_version(client, name, CHAMPION_ALIAS)
     client.set_registered_model_alias(name, CHAMPION_ALIAS, version)
-    print(f"{name}: '{CHAMPION_ALIAS}' now points to version {version} (was {previous})")
-    if previous and previous != version:
-        print(f"To point it back: make promote VERSION={previous}")
+    message = f"{name}: '{CHAMPION_ALIAS}' now points to version {version} (was {previous})"
+    if previous and str(previous) != str(version):
+        message += f"\nTo point it back: {command} VERSION={previous}"
+    return message
+
+
+def version_argument() -> str | None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--version",
+        help=f"Version to promote. Default: the version with the '{CANDIDATE_ALIAS}' alias.",
+    )
+    return parser.parse_args().version
+
+
+def main() -> None:
+    version = version_argument()
+    params = load_params().mlflow
+    configure_mlflow(params.experiment_name)
+    print(promote(MlflowClient(), params.registered_model_name, version))
 
 
 if __name__ == "__main__":

@@ -26,6 +26,21 @@ classifier:
   c: 10.0
   max_iter: 1000
 
+databricks:
+  # Unity Catalog names have three parts: catalog.schema.table.
+  # "workspace" is the catalog a Free Edition workspace can write to.
+  catalog: workspace
+  schema: embedding_service
+  # A volume holds files: the parquet file lands here before it becomes a table.
+  volume: landing
+  products_table: products
+  embeddings_table: product_embeddings
+  # A registered model is an object of the schema, as a table is.
+  model_name: product_category_classifier
+  # Serverless compute has no image of ours: Python and the libraries come
+  # from a numbered environment. Pinned, as a base image is pinned.
+  environment_version: "6"
+
 mlflow:
   experiment_name: product-embeddings
   registered_model_name: product-category-classifier

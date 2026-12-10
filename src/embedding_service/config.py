@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,17 @@ class ClassifierParams:
 
 
 @dataclass(frozen=True)
+class DatabricksParams:
+    catalog: str
+    schema: str
+    volume: str
+    products_table: str
+    embeddings_table: str
+    model_name: str
+    environment_version: str
+
+
+@dataclass(frozen=True)
 class MlflowParams:
     experiment_name: str
     registered_model_name: str
@@ -60,16 +72,29 @@ class Params:
     data: DataParams
     embedding: EmbeddingParams
     classifier: ClassifierParams
+    databricks: DatabricksParams
     mlflow: MlflowParams
 
 
-def load_params(path: Path | str = DEFAULT_PARAMS_PATH) -> Params:
-    """Read params.yaml; unknown or missing keys fail loudly."""
+# A deployment target can use a schema of its own (see databricks.yml); the
+# commands on the laptop follow with "make ... SCHEMA=name".
+SCHEMA_ENV = "EMBEDDING_SERVICE_SCHEMA"
+
+
+def load_params(path: Path | str = DEFAULT_PARAMS_PATH, schema: str | None = None) -> Params:
+    """Read params.yaml; unknown or missing keys fail loudly.
+
+    The schema on Databricks is the one of the file unless another is named,
+    by the caller or in the environment.
+    """
     raw = yaml.safe_load(Path(path).read_text())
+    if schema := schema or os.environ.get(SCHEMA_ENV):
+        raw["databricks"] = {**raw["databricks"], "schema": schema}
     return Params(
         data=DataParams(**raw["data"]),
         embedding=EmbeddingParams(**raw["embedding"]),
         classifier=ClassifierParams(**raw["classifier"]),
+        databricks=DatabricksParams(**raw["databricks"]),
         mlflow=MlflowParams(**raw["mlflow"]),
     )
 

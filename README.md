@@ -2449,18 +2449,785 @@ brew trust databricks/tap
 brew install databricks
 ```
 
-Sign in once. The command asks for the workspace URL, opens the browser and
-stores a profile named `embedding-service` in `~/.databrickscfg`. The file
-holds the URL and the sign-in method, not a token.
+Sign in once. The command opens `login.databricks.com` in the browser, finds
+the workspace of the account and stores a profile named `embedding-service` in
+`~/.databrickscfg`.
 
 ```bash
 databricks auth login --profile embedding-service
 ```
 
+The file holds the workspace URL and the sign-in method, not a token
+(`auth_storage = secure`: the token is in the macOS Keychain, lives for an hour
+and is renewed in the background). The same idea as `aws sso login`: no
+long-lived secret on disk.
+
+An empty Free Edition workspace has three catalogs (`system`, `samples`,
+`workspace`), the schema `workspace.default`, one stopped SQL warehouse
+(2X-Small) and nothing else: no jobs, experiments, volumes or models.
+
+```bash
+databricks auth profiles
+databricks catalogs list --profile embedding-service
+```
+
+### Product table
+
+On the laptop the products are a file, and which data it holds is written in a
+second file next to it (`products.manifest.json`). Nobody else sees either. In
+Unity Catalog the same data is a Delta table with a name everybody uses,
+`workspace.embedding_service.products`: parquet files plus a transaction log.
+Every change is one commit in the log and gives the table a new version, so the
+history says what changed and when, and an old version can still be read.
+
+```bash
+make dbx-products   # data/products.parquet -> the table
+make dbx-sql Q="SELECT version, timestamp, operation FROM (DESCRIBE HISTORY workspace.embedding_service.products)"
+```
+
+What `make dbx-products` does:
+
+| Step | Why |
+| --- | --- |
+| Creates the schema and a managed volume `landing`, if missing | A volume holds files under the same names and permissions as tables |
+| Uploads the file to `/Volumes/workspace/embedding_service/landing/products/<hash>/` | The content hash is part of the path: a file is never overwritten by another |
+| `CREATE OR REPLACE TABLE ... TBLPROPERTIES (...) AS SELECT ...` | One commit holds the rows, the content hash and the dataset revision, so they cannot disagree. A reader sees the old version or the new one, never half of each |
+| Counts the rows and compares with the manifest | A load that lost rows fails instead of passing quietly |
+| Same hash and same row count already there: stops | A second run adds no version, as `terraform apply` with nothing to change |
+
+The names are in `params.yaml` (`databricks:`). Which workspace is used comes
+from the CLI profile (`DATABRICKS_PROFILE`, default `embedding-service`).
+
+Checked before the first load, with statements that change nothing:
+
+| Check | Result |
+| --- | --- |
+| A `SELECT` through the SDK and the profile, warehouse stopped | Answer after 11.7 s; the warehouse starts by itself |
+| `EXPLAIN` of the `CREATE OR REPLACE TABLE` statement | Plan `AtomicReplaceTableAsSelect`: the replacement is one atomic step |
+| `SELECT *` from `read_files(...)` on a parquet file | Adds a column `_rescued_data`; the load names the columns of the manifest instead |
+| History of `samples.nyctaxi.trips` | 640 versions, each a `CREATE OR REPLACE TABLE AS SELECT`: the same pattern, run again and again |
+
+Loaded on 2026-12-10:
+
+| | |
+| --- | --- |
+| First `make dbx-products` | "is at version 0: 20000 rows, content 2a29a05c8a46" |
+| Second `make dbx-products` | "already holds this content: no new version"; the history still has one row |
+| The table | Managed, Delta, six `STRING` columns, the comment and both properties (content hash, dataset revision) |
+| The file in the volume | 1,644,448 bytes, the size of the local file |
+| The table's own file | One parquet file of 882,628 bytes: Delta wrote it again, compressed with zstd |
+| Where the files are | An S3 path chosen by Unity Catalog (a managed table): nobody types it |
+
+Found:
+
+- **The platform adds work nobody asked for.** The write also collected
+  statistics (row count, distinct values and lengths per column) and turned on
+  deletion vectors, row tracking and automatic clustering.
+- **Statistics are estimates.** They say 19,695 distinct `product_id`s;
+  `count(DISTINCT product_id)` says 20,000. They are for the query planner,
+  not for checks.
+- **The properties are readable without SQL.** `databricks tables get` shows
+  the content hash, so a pipeline can ask "is this the data I expect" without
+  starting a warehouse.
+
+A mistake and its repair, to see what the history is for. Somebody deletes a
+whole department:
+
+```bash
+make dbx-sql Q="DELETE FROM workspace.embedding_service.products WHERE department = 'Sport'"
+make dbx-sql Q="SELECT count(*) FROM workspace.embedding_service.products VERSION AS OF 0"
+make dbx-sql Q="RESTORE TABLE workspace.embedding_service.products TO VERSION AS OF 0"
+```
+
+| Version | Operation | What it did |
+| --- | --- | --- |
+| 0 | `CREATE OR REPLACE TABLE AS SELECT` | 20,000 rows |
+| 1 | `DELETE` | 653 rows gone, 19,347 left; no file written or removed, one deletion vector added; 2.4 s |
+| 2 | `RESTORE` | 20,000 rows again, 32 s after the delete |
+
+Found:
+
+- **A restore is a new version, not an undo.** The history has three rows.
+  Version 1 can still be read (19,347 rows), and the history keeps the
+  predicate of the delete (`department = Sport`): what went wrong stays on
+  record. The same as `helm rollback`, which added a revision.
+- **Neither step copied data.** The delete marked 653 rows of the one file as
+  deleted (a deletion vector); the restore pointed the table back at the file
+  without the mark. Both sizes in the restore's answer are 882,628 bytes.
+- **Old and new are readable at the same moment.** One statement counted the
+  current table and version 0 side by side. This is why a reader never sees
+  half a change: it reads the files of one version.
+- **After the restore the load step has nothing to do.** `make dbx-products`
+  says "no new version": the content hash came back with the version.
+- **Time travel is not a backup.** Files that no version in the retention
+  period needs are removed by `VACUUM` (the default is 7 days), and the files
+  live in the same storage as the table.
+
+### Serverless compute
+
+The embedding job ran on the laptop because the data was there. Now the data
+is a table in the workspace, so the code goes to the data: it runs as a task on
+serverless compute, machines that Databricks starts for the run and stops
+after it.
+
+For the service we built the image, so we knew what was in it. Here there is no
+image of ours. Python and the libraries come from a numbered *environment*
+(`environment_version` in `params.yaml`, pinned as a base image is pinned), and
+anything else is installed on top before the task starts. The documentation
+lists environment 6 with Python 3.12.3, numpy 2.3.4 and pandas 2.3.3: older
+than what `pyproject.toml` asks for (numpy 2.5, pandas 3.1), and without torch.
+And a task can only download a model if the network lets it out.
+
+So before the job is moved, a probe measures what a task gets:
+
+```bash
+make dbx-probe   # runs jobs/probe.py once on serverless compute
+```
+
+`jobs/probe.py` uses the standard library only. It reports the machine (CPUs,
+memory), the versions of the libraries the pipeline needs, whether PyPI,
+Hugging Face and the PyTorch index answer, and how long the product table
+takes to read through Spark. It is a one-time run: no job is created and
+nothing is scheduled. The result is kept in `artifacts/databricks/probe.json`.
+
+Measured on 2026-12-10 (environment 6):
+
+| | |
+| --- | --- |
+| The run | Succeeded: 0 s in the queue, 3 s until the machine was ready, 26 s running |
+| Machine | Linux on aarch64 (ARM), 4 CPUs, 15.3 GB memory, 62 GB free in `/tmp`, no container limit on CPU or memory |
+| Python | 3.12.3, the minor version `pyproject.toml` asks for |
+| Installed, older than our lock file | numpy 2.3.4 (ours 2.5.5), pandas 2.3.3 (3.1.2), pyarrow 21.0.0 (26.0.1), scikit-learn 1.7.2 (1.9.1), mlflow-skinny 3.12.0 (3.18.0), databricks-sdk 0.122.0 (0.172.0) |
+| Not installed | torch, sentence-transformers, transformers, huggingface-hub, the full mlflow |
+| Network | All seven hosts answered: pypi.org, files.pythonhosted.org, download.pytorch.org, huggingface.co (the API, and the model file from its CDN), github.com, example.com. No proxy, no package index of the workspace |
+| Product table | 20,000 rows through Spark 4.2.0 into pandas in 13.4 s |
+
+Found:
+
+- **Serverless really starts in seconds.** Three seconds from the request to a
+  machine; an EKS node took minutes.
+- **The documentation was right about the libraries, and that is the
+  problem.** Installing this package as it is would pull numpy 2.5 and pandas
+  3.1 over the versions the platform's Spark client was tested with. The job
+  must add only what is missing (sentence-transformers and torch, at the
+  versions of the lock file) and take the rest from the environment.
+- **The restriction to "trusted domains" did not show.** Every host answered,
+  `example.com` included. That is true for these seven hosts on this day, not
+  a promise.
+- **The machine is ARM.** A wheel with compiled code must exist for
+  `linux/aarch64`. torch has one, but the build on PyPI brings the GPU
+  libraries on ARM as well (checked by resolving for that platform), so the
+  job takes the CPU-only build from the PyTorch index, as the Docker image
+  does.
+- **The vectors will come from other library versions than the service
+  uses.** Same model commit, different numpy and another machine: whether the
+  vectors still match is something to measure, not to assume.
+
+### Embedding job
+
+The second step of the pipeline, as a task on serverless compute. It reads the
+product table, makes one vector per product and writes them to a second table,
+`workspace.embedding_service.product_embeddings`.
+
+```bash
+make dbx-embed    # copies the source to the workspace, runs jobs/embed_products.py once
+make dbx-parity   # compares the vectors with the ones "make embed" made on the laptop
+```
+
+**Dependencies.** In the image the whole environment is ours. Here the
+platform's libraries live in it too, tested against each other. Resolving for
+the platform (Linux aarch64, Python 3.12) on the laptop, before any run:
+
+| What is installed on top | Result |
+| --- | --- |
+| Only what is missing, the platform's versions kept | Resolves; numpy 2.3.4 and scikit-learn 1.7.2 stay |
+| This package with its dependencies, the platform's versions kept | No solution: `scikit-learn>=1.9.1` against `==1.7.2` |
+| This package with its dependencies, free | Resolves, and puts numpy 2.5.5, pandas 3.1.2, pyarrow 26.0.1 and scikit-learn 1.10.0 over the platform's |
+| `torch==2.15.0` from PyPI | Brings the GPU libraries (`nvidia-*`) on ARM as well |
+| `torch==2.15.0+cpu` from the PyTorch index | One wheel of 171 MB, no GPU libraries |
+
+So the job adds three lines to the environment and one index:
+sentence-transformers, transformers and torch, at the versions installed on
+the laptop (read from the lock file's environment, not typed), torch as the
+CPU-only build. These are the libraries that decide the vectors. numpy, pandas
+and the Spark client stay as the platform has them.
+
+**Code.** The package is not installed as a wheel, because that would install
+its dependencies as well. Its source and `params.yaml` are copied to the
+user's folder in the workspace, under the same paths as in the repository,
+and the task puts that folder on the import path. The `Embedder` and the text
+template that run on Databricks are the files the service uses.
+
+**What the task does** (`src/embedding_service/embedding_table.py`):
+
+| Step | Why |
+| --- | --- |
+| Reads the latest version number and the content hash of the product table | The vectors will say which data they belong to |
+| Reads the products `VERSION AS OF` that number | A change to the table during the run cannot mix in |
+| Builds the texts, loads the model commit of `params.yaml`, encodes | The same code path as the batch job on the laptop and the service |
+| Lands the vectors in the volume as parquet, then `CREATE OR REPLACE TABLE ... AS SELECT` from the file | The same two steps as for the products; one commit holds vectors and lineage |
+| Writes the lineage as table properties | Source table, its version and content hash, model name and commit, text template, dimension, library versions: the `manifest.json` of the laptop, inside the table |
+| Hashes data, model and text template into one key; same key on the table: stops | The same input gives the same vectors, so nothing is embedded twice. A build cache for a batch job |
+
+**First run, 2026-12-10** (environment 6, 4 ARM CPUs):
+
+| Measured | Value |
+| --- | --- |
+| Run | Success: queue 0 s, setup 2 s, execution 399 s |
+| Before the task's first line | About 74 s of the 399: installing the three libraries, starting Python, imports (not timed separately) |
+| Read 20,000 products at version 2 | 0.9 s |
+| Load the model from Hugging Face | 9.7 s |
+| Embed | 298.5 s: 67 products per second |
+| Land the parquet file and create the table | 15.6 s; the file is 31.5 MB (20,000 x 384 numbers of 4 bytes are 30.7 MB: vectors do not compress) |
+| Table | Version 0, `product_id string, embedding array<float>`, 20,000 rows, 20,000 distinct ids, every vector 384 long with length 1.0, no product without a vector |
+| Libraries used | torch 2.15.0+cpu, sentence-transformers 6.3.0, transformers 5.26.0 (ours), numpy 2.3.4 (the platform's) |
+| The same job again | Success in 44 s of execution: "already holds the vectors of this input", nothing embedded, the history still has one version |
+
+Found:
+
+- **The environment took the extra index.** The `--extra-index-url` line was
+  accepted and torch came as the CPU-only build: the properties of the table
+  say `2.15.0+cpu`.
+- **The table carries its lineage.** Source table and version, the content
+  hash of the data, model commit, text template and library versions are
+  properties of the table, written in the commit that wrote the vectors.
+- **Parity holds, bit equality does not.** `make dbx-parity` compared all
+  20,000 products: smallest cosine 1.000000, largest difference in one number
+  3.5e-07, and not one vector identical bit for bit. Same model commit, same
+  torch version, same text and data; the build of torch, numpy and the
+  machine differ. The differences are the last bits of a 32-bit float, far
+  below anything a similarity search can see. Two consequences: a hash of the
+  vectors is not the same on two platforms, so the job's key is built from
+  the inputs, never from the output; and "same vectors" has to be a measured
+  tolerance, not an equality.
+- **A run that does nothing still costs 44 seconds.** The key is compared
+  inside the task, so the compute starts and the libraries are there before
+  the answer is "nothing to do". That is the fixed price of a run on this
+  platform; the 355 seconds saved are the model work.
+- **Eleven times slower than the laptop.** 67 products per second here, about
+  750 on the laptop, with the same model and batch size. The cause is not
+  measured yet. This service met one such cause before (thread pools larger
+  than the CPU share, see "Thread pools and the CPU limit"), but that is a
+  suspicion until the thread counts on this machine are read. For 20,000
+  products five minutes are fine; for a catalog of millions this number
+  decides the design (more tasks in parallel, or GPUs).
+
+### Training and the model registry
+
+The third step of the pipeline, as a task on serverless compute. It reads the
+embeddings table and the product table, trains the same classifier as
+`make train` and registers it in Unity Catalog as
+`workspace.embedding_service.product_category_classifier`.
+
+```bash
+make dbx-train     # trains once on serverless compute, registers a version with the alias "candidate"
+make dbx-model     # shows the versions and where the aliases point (changes nothing)
+make dbx-promote   # points "champion" at the candidate (or: make dbx-promote VERSION=N)
+```
+
+**What changes when MLflow is managed.** The calls in the code are the same
+ones. What they talk to is different:
+
+| | On the laptop (`make mlflow-ui`) | In the workspace |
+| --- | --- | --- |
+| Tracking server | A process to start, a sqlite file and a folder | Part of the workspace; code that runs there needs no address |
+| Experiment | A name | An object in a workspace folder, with permissions of its own |
+| Model registry | The same server | Unity Catalog: the model is `catalog.schema.model`, an object of the schema like a table |
+| Who may register or load | Whoever reaches the port | Whoever was granted it: `CREATE MODEL` on the schema to register, `EXECUTE` on the model to load |
+| What a version must have | Nothing | A signature (the columns and types it takes and returns) |
+| Pointing at a version | Aliases | Aliases; the older "stages" do not exist |
+| Where it came from | The tags this project writes | The same tags, and the tables as inputs of the run, which the catalog can draw as lineage |
+
+**The task** (`src/embedding_service/classifier_model.py`):
+
+| Step | Why |
+| --- | --- |
+| Reads the properties of the embeddings table and refuses vectors of another model commit | The classifier is only valid for the embedding model it was trained on |
+| Reads the vectors at their latest version and the products at the version the vectors were made from | Labels and vectors belong to the same state of the catalog, whatever was loaded since |
+| Hashes the key of the vectors and the classifier parameters into a training key; a version with that tag exists: stops | A scheduled run with nothing new registers nothing |
+| Trains with `train_and_evaluate`, the function `make train` uses | One implementation, two places to run it |
+| Logs parameters, metrics, the report and the model to the experiment; registers the version; copies the lineage onto it as tags; sets `candidate` | The registry alone answers what produced a version |
+
+**Dependencies.** One line is added to the environment: scikit-learn at the
+version of the lock file (the platform has 1.7.2, the lock file 1.9.1). The
+model is a pickle of scikit-learn objects and the service loads it with the
+version of the lock file. Resolved for the platform before any run: it comes
+with numpy 2.3.4 kept. MLflow is not added: the client the platform ships is
+its way to its own tracking server.
+
+**Checked before the first run** (read-only):
+
+| Check | Result |
+| --- | --- |
+| Experiments in the workspace | None |
+| Default registry of the MLflow client against the workspace | `databricks-uc` |
+| Registered models visible | About a hundred in `system.ai` (models Databricks shares), none of ours |
+| The versioned join the task sends | 20,000 rows, every product has a label, 112 product types |
+| The same training on the laptop, vectors made on the laptop | accuracy 0.869464, macro F1 0.877111; 54 classes, 15,440 train rows, 3,861 test rows, 699 rows of rare classes left out |
+
+**First run, 2026-12-10** (environment 6, 4 ARM CPUs):
+
+| Measured | Value |
+| --- | --- |
+| Run | Success: queue 0 s, setup 2 s, execution 91 s (about 54 s of it before the task's first timer: installing scikit-learn, starting Python, imports) |
+| Read 20,000 vectors and labels through Spark into pandas | 5.5 s |
+| Train | 20.9 s (1.0 s on the laptop) |
+| Log the model, register the version, tags, alias | 10.9 s |
+| Registered | Version 1 of `workspace.embedding_service.product_category_classifier`, status READY, alias `candidate`, 14 lineage tags |
+| Metrics | accuracy 0.869982, macro F1 0.876863; 54 classes, 15,440 train rows, 3,861 test rows, 699 left out |
+| Libraries | scikit-learn 1.9.1 (ours), mlflow 3.12.0 and numpy 2.3.4 (the platform's) |
+| Machine | 4 CPUs; thread pools: OpenBLAS 4, OpenBLAS 4, OpenMP 4 |
+| Lineage in Unity Catalog | Both tables point downstream to version 1 of the model; each table points upstream to its file in the volume |
+| The same run again | Success in 33 s of execution: "nothing trained, no new version"; the model still has one version and the experiment one run |
+| `make dbx-promote` | `champion` now points to version 1 (was not set); `candidate` still points to it too |
+
+Found:
+
+- **The platform's MLflow was enough.** `mlflow-skinny` 3.12.0, as the
+  environment ships it, logged the scikit-learn model and registered it in
+  Unity Catalog. Nothing of MLflow had to be installed.
+- **The same training does not give the same model.** The expectation before
+  the run was the laptop's numbers. Three trainings with the same seed, split
+  and scikit-learn version gave three results:
+
+  | Vectors from | Trained on | Correct of 3,861 | accuracy |
+  | --- | --- | --- | --- |
+  | Laptop | Laptop | 3,357 | 0.869464 |
+  | Databricks | Laptop | 3,360 | 0.870241 |
+  | Databricks | Databricks | 3,359 | 0.869982 |
+
+  The vectors differ by at most 3.5e-07, and that is enough: the two models
+  trained on the laptop disagree on 9 of 3,861 test products, their
+  coefficients differ by up to 0.05, and the optimizer stopped after 131 and
+  136 iterations. The optimizer stops at a tolerance, not at an exact point,
+  and small differences in the input or in the machine's arithmetic move
+  where it stops. All three are within 0.08 percentage points. So parity for
+  a trained model is a tolerance on its metrics, as parity for vectors is a
+  tolerance on cosine; and what makes a model reproducible is the registered
+  version, not running the training again.
+- **Lineage is recorded where Spark does the work.** Unity Catalog shows
+  table to model for both tables, because the run declared them as inputs.
+  It does not show products to embeddings: the vectors leave Spark, are made
+  in pandas and come back as a file, so the catalog sees only the file. That
+  link exists because the job writes it as table properties.
+- **The version says it was trained from uncommitted code.** The tag
+  `git_dirty` is `true` and `git_commit` names the last commit before this
+  work: the run was started before the code was committed. The tag did what
+  it is for.
+- **Slow again, and not for the reason suspected.** Training took 20.9 s
+  against 1.0 s on the laptop, after 67 against 750 products per second in
+  the embedding job. Each thread pool has 4 threads on 4 CPUs, so the pools
+  are not larger than the machine, unlike in the container of Stage 3. The
+  cause is still not measured.
+
+### Why serverless is slower: one benchmark, two machines
+
+The embedding job makes about 70 vectors a second on serverless compute and
+about 750 on the laptop. Two guesses were wrong before anything was
+measured: the thread pools are not oversubscribed (4 threads on 4 CPUs), and
+the laptop does not use its GPU (`Embedder.load()` pins `device="cpu"`).
+
+```bash
+make benchmark       # this machine: 500 products with 1, 2, 4 ... threads
+make dbx-benchmark   # the same function on serverless compute, then both side by side
+```
+
+The same function runs on both machines (`embedding_service/benchmark.py`),
+on the same texts (a hash of the texts is compared), with the libraries of
+the embedding job. It varies one thing, the number of threads, and records
+what the speed can depend on: the processor, the cores the process may use,
+the limit of the container, and the math library torch was built with.
+
+Both machines, 2026-12-10, texts per second:
+
+| Threads | Laptop (Apple M3 Pro, torch built with Accelerate) | Serverless (Neoverse V1, torch built with OpenBLAS and oneDNN) | Laptop is |
+| --- | --- | --- | --- |
+| 1 | 425 | 67.7 | 6.3 times faster |
+| 2 | 583 | 69.6 | 8.4 times faster |
+| 4 | 713 | 65.6 | 10.9 times faster |
+| 6 (laptop's own choice) | 736 | | |
+
+The serverless machine: 4 CPUs, all usable, no limit from the container
+(`cpu.max` is `max 100000`), torch 2.15.0+cpu using 4 threads by itself.
+
+- **On serverless, threads add nothing.** One thread makes 67.7 texts a
+  second, four make 65.6. The four CPUs the machine reports do not show up
+  in the work.
+- **So the gap has two parts.** One thread is 6.3 times slower than on the
+  laptop, and the laptop gets another 1.7 times from its threads while
+  serverless gets none: together the 10.6 times measured overall.
+- **A bigger machine would not help.** More CPUs are more threads, and
+  threads change nothing here. That decision is settled by the measurement.
+- **The builds differ as expected, but that is not shown to be the cause.**
+  Accelerate on macOS, OpenBLAS and oneDNN on Linux for ARM. A different
+  library can explain a slower thread; it does not by itself explain why
+  four threads are no faster than one.
+- **Even on the laptop the work is not very parallel.** With six threads
+  about two cores are busy (processor time per second: 2.1).
+- **Measured again alone, the numbers are the same** (68.2, 69.3, 66.8):
+  the pipeline run that the trigger started during the first measurement
+  did not disturb it.
+
+The second run measured two more things, to find out why threads add
+nothing: the processor time the process used per second, and the same plain
+Python work in 1, 2 and 4 separate processes.
+
+| | Laptop | Serverless |
+| --- | --- | --- |
+| Cores busy with 1 thread asked | 1.0 | 1.8 |
+| Cores busy with 4 threads asked | 1.9 | 1.9 |
+| Plain Python work, 1 process | 0.39 s | 0.85 s |
+| The same in 2 processes at once | 0.38 s: 2.1 times the work | 0.92 s: 1.8 times the work |
+| The same in 4 processes at once | 0.40 s: 3.9 times the work | 1.84 s: 1.9 times the work |
+
+- **The machine reports four CPUs and does the work of two.** Four processes
+  take twice as long as one or two. Nothing the process can read says so:
+  4 CPUs, all usable, no limit in `cpu.max`. Only doing work shows it.
+- **The embedding already uses both, whatever number of threads is asked
+  for.** 1.8 to 1.9 cores are busy in every row, also with one thread: on
+  this build something besides the threads torch counts keeps a second core
+  busy. Whether that core does useful work or waits actively was not
+  measured.
+- **So there is nothing left to split.** Dividing the products over four
+  processes was the cheap fix I had in mind; with two cores' worth of
+  machine and 1.9 of them busy it would gain nothing. Not built.
+- **One core is 2.2 times slower for plain Python** (0.85 s against 0.39 s),
+  and the embedding is 6 times slower at its best against one laptop thread.
+  The slower core accounts for 2.2 of those 6 times; the remaining factor
+  of about 2.7 is in how this build of torch runs the model, and which part
+  of that (the math library, the threads) is not determined.
+
+Where this leaves the decision:
+
+| Option | What the measurements say |
+| --- | --- |
+| A bigger machine of the same kind | Not offered on Free Edition; and the reported CPU count is not what the work gets |
+| More processes on this machine | Nothing to gain: two cores' worth, both busy |
+| Another runtime for the model (another build, ONNX) | Could address the unexplained part; not tried |
+| A GPU, or compute of your own in a paid workspace | The option for a catalog of millions; not available here |
+
+For this project the speed stays as it is: 20,000 products take seven
+minutes, the job skips when nothing changed, and the development target
+tries a change on 2,000. What carries over is the method: before asking for
+more CPUs, measure whether the work can use them, and whether the CPUs are
+there.
+
+### The pipeline as a bundle
+
+`make dbx-embed` and `make dbx-train` each send one run from the laptop: a
+person decides the order and waits. `databricks.yml` declares the pipeline
+instead: one job, two tasks, training after the vectors. A bundle is that
+file plus the code it points to; the CLI makes the workspace match it.
+
+```bash
+make dbx-validate   # checks databricks.yml against the workspace (deploys nothing)
+make dbx-plan       # what a deploy would create, change or delete (deploys nothing)
+make dbx-deploy     # copies the code to the workspace, creates or updates the job
+make dbx-run        # runs the job now, waits, prints what each task did
+make dbx-results    # what each task did in the last run, whoever or whatever started it
+```
+
+Each command takes the target: `make dbx-plan BUNDLE_TARGET=prod`. Without
+it the target is `dev`.
+
+| In this project before | In the bundle |
+| --- | --- |
+| `terraform plan` / `apply`, state in S3 | `bundle plan` / `deploy`, state in a folder of the workspace |
+| A Helm chart with values per environment | `databricks.yml` with targets |
+| `copy_to_workspace()` in `lakehouse.py` | `sync.paths`: what is copied |
+| `jobs.submit` from the laptop, one run, no job left behind | A job that exists in the workspace: it has a history, can get a schedule and permissions |
+| The order of two `make` commands | `depends_on` |
+| `job_dependencies()` in Python | `environments` in YAML, kept equal to the lock file by `tests/test_bundle.py` |
+
+**Development mode.** The target `dev` has `mode: development`. Resolved
+against the workspace (`bundle validate`, read-only):
+
+| What | Value |
+| --- | --- |
+| Job name | `[dev <user name>] embedding-service-pipeline`, tagged `dev: <user name>` |
+| Files | `/Workspace/Users/<user>/.bundle/embedding-service/dev/files` |
+| State | `/Workspace/Users/<user>/.bundle/embedding-service/dev/state` |
+| Schedules and triggers | Paused |
+| Deployment lock | Off: two people do not share a development copy |
+| Engine | The CLI calls the workspace's APIs itself (no Terraform) |
+
+So every engineer deploys a copy of the job of their own, from their own
+working tree, and the copies do not collide.
+
+**Checked before the first deploy** (read-only):
+
+| Check | Result |
+| --- | --- |
+| `bundle validate` | Validation OK |
+| `bundle plan` | `create jobs.pipeline`: 1 to add, 0 to change, 0 to delete |
+| `bundle sync --dry-run` | Only `jobs/`, `params.yaml` and the `.py` files of `src/`; no tests, no infrastructure, no caches |
+| Parameters after substitution | Each task gets the folder of the copied files; training also gets the git commit, whether the tree was clean, and the experiment's path |
+
+**First deploy and run, 2026-12-10:**
+
+| Step | Result |
+| --- | --- |
+| `make dbx-plan` | `create jobs.pipeline`: 1 to add |
+| `make dbx-deploy` | 38 files uploaded, 1 resource created |
+| The job in the workspace | `[dev <user name>] embedding-service-pipeline`, tag `dev`, `train` after `embed`, deployed by a bundle and locked for editing in the UI |
+| `make dbx-plan` again | 0 to add, 0 to change, 0 to delete, 1 unchanged |
+| `make dbx-run` | Success in 76 s: `embed` 48 s, then `train` 24 s, each with 1 to 2 s of setup |
+| What the tasks did | Both found their input unchanged: nothing embedded, nothing trained |
+| After the run | Embeddings table still at version 0, products at 2, the model has one version |
+
+Found:
+
+- **The tasks import from the folder the bundle copies to.** The same entry
+  points as the single-task commands, started from
+  `.bundle/embedding-service/dev/files` instead of the folder
+  `copy_to_workspace()` filled.
+- **The tasks run one after the other, each on compute of its own.** `train`
+  started 51 s after the run: when `embed` had finished. Each task installs
+  its own environment; nothing of the first is reused by the second.
+- **76 seconds is the price of a pipeline run with nothing to do.** A
+  schedule of once an hour would spend about half an hour of compute a day
+  on finding nothing. A trigger on the product table changing would spend it
+  only when there is work.
+- **`bundle run` prints the log of each task.** The marked result lines of
+  both tasks arrive in the terminal, so a failing task is readable without
+  opening the workspace.
+
+**What development mode does not separate.** The job is a copy; the tables
+it writes are not, unless the tasks are told where to write. In the first
+deploy both targets would have read the schema from `params.yaml`, the same
+for everyone: a change to a parameter in a development copy would have
+rewritten the table everybody reads. The targets below close that gap.
+
+#### Targets: `dev` and `prod`
+
+What differs between the targets is a variable of the bundle; each target
+sets it, and the job passes it to the tasks as arguments.
+
+| | `dev` | `prod` |
+| --- | --- | --- |
+| Mode | `development` | `production` |
+| Job name | `[dev <user name>] embedding-service-pipeline` | `embedding-service-pipeline` |
+| Files and state | `.bundle/embedding-service/dev` in the folder of whoever deploys | `.bundle/embedding-service/prod`, a root path the file must name |
+| Schema (tables, volume, model) | `embedding_service_dev` | `embedding_service` |
+| Products embedded | The first 2,000 by id | All |
+| MLflow experiment | In the folder of the copy | The one `make dbx-train` uses |
+| The trigger on the product table | Paused | Active |
+
+```bash
+make dbx-products SCHEMA=embedding_service_dev   # the product table of the development schema
+make dbx-deploy                                  # the development copy of the job
+make dbx-run                                     # embeds the sample, trains on it
+make dbx-deploy BUNDLE_TARGET=prod               # the production job
+make dbx-run BUNDLE_TARGET=prod
+```
+
+- **The schema is an argument, not a second parameters file.** `--schema`
+  reaches `load_params()`; the table and model names stay those of
+  `params.yaml`. The commands on the laptop follow with `SCHEMA=`.
+- **The sample is part of the input key.** 2,000 vectors are other output
+  than 20,000, so `max_products` goes into the hash that decides whether the
+  work is done. The key of the whole table is the one it had before samples
+  existed: nothing in production is embedded again because of this change.
+- **A sample is for trying the pipeline, not for judging the model.** Of the
+  first 2,000 products, 1,185 are in one of the 12 product types with at
+  least 50 examples (measured with a query); the whole table has 54 such
+  types. The model of the development schema proves that the code runs.
+- **Production mode asks for one place.** Without `workspace.root_path` the
+  CLI refuses the target: "to make sure only one copy is deployed". With
+  `/Workspace/Shared/...` it warns that every user of the workspace can
+  write there, which is the code the production job runs. The path is in the
+  folder of whoever deploys; in a team that is the service principal of the
+  CI pipeline, and nobody deploys production from a laptop.
+
+Checked before deploying (2026-12-10):
+
+| Check | Result |
+| --- | --- |
+| `make dbx-validate`, `make dbx-plan` (dev) | Validation OK; `update jobs.pipeline`: 0 to add, 1 to change |
+| What the plan compares | Three values per field: the last deploy, the file, and the job as the workspace has it now (`GET /api/2.2/jobs/get`). A change made outside the bundle shows up as a difference, and the next deploy puts the file's value back |
+| `prod` with the shared root path | Resolves: job without prefix or tag, no presets, schema `embedding_service`, `--max-products 0`; plan: 1 to add; one warning (above) |
+| `prod` with the root path of the file | Checked by the first `make dbx-plan BUNDLE_TARGET=prod`: 1 to add, no warning |
+
+First run of the development target, 2026-12-10:
+
+| Step | Result |
+| --- | --- |
+| `make dbx-products SCHEMA=embedding_service_dev` | Schema, volume and table created: version 0, 20,000 rows, the same content hash as production |
+| `make dbx-deploy` | 7 files uploaded (the ones that changed), job updated: 0 created, 1 changed |
+| `make dbx-run` | Success in 162 s: `embed` 116 s, then `train` 41 s |
+| `embed` | 2,000 rows, 384 dimensions, input key `3b711db308e9`; load model 16.0 s, embed 28.3 s (71 products/s), write 16.1 s |
+| `train` | Version 1 of the model in the development schema, alias `candidate`: accuracy 0.869, macro F1 0.840 on 12 classes (948 train rows, 237 test rows, 815 left out); train 1.8 s, register 10.7 s |
+| Experiment | Created by the first run in the folder of the copy: `.bundle/embedding-service/dev/product-embeddings` |
+| Production after the run | Embeddings table still at version 0 with 20,000 rows; the model still has one version, `champion` on it |
+
+Found:
+
+- **The copy is separate now.** A run that embedded and trained left the
+  production schema as it was. The development table records its own
+  lineage: `max_products = 2000`, made from version 0 of its own product
+  table.
+- **The whole pipeline in under three minutes instead of eight.** The same
+  two tasks on all products took 399 s and 91 s when they did the work.
+- **About half of the run is not our code.** The steps the tasks time add up
+  to 63 s of the 116 s of `embed` and to 15 s of the 41 s of `train`; the
+  rest is installing the environment and starting Python and Spark, the same
+  48 s and 24 s the tasks took when they had nothing to do. A sample makes
+  the work smaller, not the start.
+- **The sample embeds at the speed of the whole table.** 71 products a
+  second here, 67 on 20,000: the slowness against the laptop is in the
+  throughput, not in a start-up cost that a longer run would spread out.
+- **The numbers of the sample are not the numbers of the model.** 12 classes
+  instead of 54; an accuracy close to production's is a coincidence of an
+  easier problem with less data, not a result.
+
+First deploy and run of the production target, 2026-12-10:
+
+| Step | Result |
+| --- | --- |
+| `make dbx-plan BUNDLE_TARGET=prod` | `create jobs.pipeline`: 1 to add; no warning about the root path |
+| `make dbx-deploy BUNDLE_TARGET=prod` | 38 files uploaded to the target's own folder, 1 resource created |
+| Jobs in the workspace | `embedding-service-pipeline` and `[dev <user name>] embedding-service-pipeline`, both deployed by a bundle and locked in the UI |
+| `make dbx-run BUNDLE_TARGET=prod` | Success in 82 s; both tasks found their input unchanged |
+| The input key of the whole table | `f8af998e87db`, as before samples existed: nothing embedded again, the table still at version 0 |
+
+Each target has files and state of its own: the development copy got the 7
+changed files, production all 38. One commit is deployed to two places, one
+after the other, as one image is released to two namespaces.
+
+#### When the job runs: a trigger on the product table
+
+The job has no schedule. It starts when `products` of its schema gets a new
+version, after the table has been quiet for 60 seconds.
+
+| | Schedule (cron) | Table update trigger |
+| --- | --- | --- |
+| Starts | By the clock | When the watched table has a new version |
+| A day without new products | 24 runs of about 80 s that find nothing, at one an hour | No run |
+| New products at 10:05 | Embedded at 11:00 | Embedded a minute or two after the load |
+| A load in several commits | May run in the middle of it | One run, after the table is quiet |
+| What it costs to watch | Nothing | Nothing on compute: the control plane reads the table's history |
+| Fits | Work that depends on time: a nightly report, retraining every week | Work that depends on data arriving |
+
+- **Two layers decide, and they answer different questions.** The trigger
+  answers "did something happen to the table" and is cheap and coarse: any
+  new version starts a run. The input key answers "did what the vectors are
+  made from change" and is exact. A new version with the same content starts
+  a run that embeds nothing.
+- **A run cannot start the next one.** The trigger watches `products`; the
+  tasks write `product_embeddings` and the model. A test checks that no
+  watched table is one the tasks write.
+- **Development mode pauses it.** The same lines resolve to
+  `pause_status: PAUSED` in `dev` and `UNPAUSED` in `prod` (read from
+  `bundle validate`): a copy of the job never starts by itself.
+- **The run could be told what changed.** A triggered run can receive the
+  version that started it (`{{job.trigger.table_update.version}}`). The
+  tasks do not take it: they read the latest version and record which one
+  that was, so a run started by hand and a triggered one behave the same.
+
+Checked before deploying (2026-12-10): `bundle plan` shows one field to
+update in each target, `trigger`. From the documentation: managed Delta
+tables in Unity Catalog are supported; the identity the job runs as needs
+`SELECT` on the table; a trigger can watch up to 25 tables; what counts is
+"data changes such as updates, merges, and deletes".
+
+Tried on the production target, 2026-12-10:
+
+| Step | Result |
+| --- | --- |
+| `make dbx-deploy` (dev), then `BUNDLE_TARGET=prod` | 0 files uploaded, 1 resource changed in each: only the job definition differs. In the workspace the trigger is `PAUSED` in dev, `UNPAUSED` in prod |
+| An `UPDATE` of one row to its own value, seconds after the deploy | Version 3 of the table at 14:27:18 UTC. No run, not in ten minutes and not in four hours |
+| The same `UPDATE` again | Version 4 at 18:36:32 UTC. A run started by itself at 18:37:42, 70 s later: the 60 s of quiet plus 10 s |
+| The triggered run | Trigger `TABLE`; `embed` 46 s, `train` 24 s; both found their input unchanged |
+
+- **Free Edition runs the trigger**, and the start is fast: ten seconds
+  after the wait is over.
+- **A change that lands right after the trigger is created can be missed.**
+  The first `UPDATE` came seconds after the deploy and never started a run;
+  the second did within 70 seconds. The explanation that fits is that the
+  trigger took the table as it found it at its first look, version 3
+  included, as the starting point. Not proven: nothing in the job's state
+  says which version the trigger last saw. What follows for operations:
+  after deploying a trigger, do not assume the next load is covered; check
+  that a run started, or start one by hand.
+- **The two layers did what they are for.** A new version with the same
+  content started a run (the trigger is coarse), and the run embedded and
+  trained nothing (the input key is exact): 75 seconds of compute to find
+  out that a rewrite of one row to its own value changed nothing.
+
+**"Read-only" has a footnote.** Checking the production target the first
+time left an empty folder in the workspace
+(`/Workspace/Shared/.bundle/embedding-service/prod/files`): `bundle validate`
+or `bundle plan` creates the folder the files will go to when it is not
+there. On the development target, where the folder existed, the debug log of
+both commands shows only `GET` calls. The first `bundle plan` of the
+production target with its final root path left three folders there
+(`files`, `state`, `artifacts`). Nothing is deployed by either command, but
+"changes nothing" was too strong, and the help text of the Makefile says so
+now. The folder under `/Workspace/Shared` is empty and unused since the root
+path moved.
+
+#### A library upgrade: the vectors are checked, not embedded again
+
+The input key decides whether the job embeds. What belongs in it is one
+question: can this setting change what a vector means?
+
+| Setting | In the key | Why |
+| --- | --- | --- |
+| Content of the products, model and its commit, normalization, text template, size of the sample | Yes | Each of them makes other vectors: other products, another model, other text |
+| Batch size, number of threads, the machine | No | They change the speed. Measured on the laptop, 500 products: batches of 8 instead of 64 leave 327 vectors identical bit for bit, the rest differ by at most 1.6e-07, lowest cosine 1.000000 |
+| Versions of torch, transformers, sentence-transformers, numpy | No, but written on the table | They should not change the vectors, and a patch release must not cost seven minutes of embedding. But "should not" is an assumption |
+
+The third row is the one this section is about. Until now the assumption was
+checked by hand: `make dbx-parity` after the first run on Databricks. A job
+that starts by itself cannot rely on somebody remembering that, so the job
+checks itself:
+
+| The table already holds the vectors of this input, and | The job |
+| --- | --- |
+| the environment has the libraries the vectors were made with | skips, as before: no model is loaded |
+| the libraries differ and were not checked before | embeds the first 200 products again and compares them with the stored vectors |
+| ... the vectors match (every cosine at least 0.9999) | writes the checked libraries on the table (`embedding_service.verified_with`), then skips. The next run does not ask again |
+| ... the vectors differ | fails, and changes nothing: no vectors are replaced, nothing is marked. Every run fails until somebody decides |
+
+- **Why fail instead of embedding again?** Other vectors after an upgrade
+  are not a new input, they are a finding. The classifier was trained on the
+  old ones and the service that embeds a query must make the same vectors as
+  the batch job. Replacing the table silently would hide that; the failed
+  task makes the job red, and a red job is what monitoring already watches.
+- **Why 200 products and not all?** The check has to cost little next to
+  what it saves: 200 products are three seconds of embedding on serverless
+  plus loading the model, against seven minutes for the table. A library
+  that changed the vectors changes them for every text, not for one in a
+  thousand: that is the assumption behind a sample.
+- **The answer is kept on the table, as a property.** That makes a new
+  version of the table with the same rows. Training does not run again
+  because of it: its key is made from the input key of the vectors, not from
+  the version of the table.
+- **The threshold is a cosine, not equality.** Tried on the laptop with the
+  real model, same code and same libraries, 200 products against the vectors
+  of the batch job: 163 identical bit for bit, the largest difference
+  1.3e-07, lowest cosine 1.000000. The products were embedded in other
+  batches, that is all. A check for equality would fail on every run.
+- **What a failing check looks like**, same setup with the first ". " of
+  every text replaced by " | ": no vector identical, largest difference
+  0.085, lowest cosine 0.890745. Four orders of magnitude away from float
+  noise: the threshold of 0.9999 sits between two very different things.
+
+```bash
+make dbx-embed VERIFY=1   # one run: compares 200 products also when the libraries are the same
+```
+
+The vectors in production were made with torch 2.15.0+cpu, transformers
+5.26.0, sentence-transformers 6.3.0 and numpy 2.3.4; the laptop has numpy
+2.5.5, which is the kind of difference the check exists for. The check that
+starts by itself is covered by tests with a fake of Spark; in the workspace
+it runs for the first time with the first real upgrade.
+
 ## Project layout
 
 ```
 params.yaml                    All pipeline parameters
+databricks.yml                 The pipeline on Databricks as a bundle: one job, two tasks, their environments, the targets dev and prod
 Dockerfile                     Container image of the inference service
 .dockerignore                  What may be sent to the Docker build
 k8s/
@@ -2502,10 +3269,20 @@ charts/embedding-service/      Helm chart of the inference service
     servicemonitor.yaml        Tells Prometheus to scrape the pods (optional)
     dashboard.yaml             ConfigMap that carries the dashboard to Grafana
     prometheusrule.yaml        The alert rules of the service (optional)
+jobs/
+  probe.py                     Runs on Databricks serverless compute: reports the machine, libraries and reachable hosts
+  embed_products.py            Runs on Databricks serverless compute: entry point of the embedding job
+  train_classifier.py          Runs on Databricks serverless compute: entry point of the training step
+  benchmark_embedding.py       Runs on Databricks serverless compute: entry point of the embedding benchmark
 src/embedding_service/
   config.py                    Typed access to params.yaml, local paths
+  tables.py                    Table property names and checks for SQL text, shared by the laptop and Databricks
   text.py                      Text preprocessing shared by batch job and service
   embedder.py                  Loads and calls the embedding model (batch job and service)
+  embedding_table.py           The embedding job on Databricks: products table in, embeddings table out
+  benchmark.py                 How fast a machine embeds with 1, 2, 4 ... threads: the same function on the laptop and on Databricks
+  classifier_model.py          The training step on Databricks: embeddings table in, model version in Unity Catalog out
+  lakehouse.py                 The Databricks workspace: Unity Catalog names, files in a volume, SQL statements
   lineage.py                   Hashes, git state, library versions
   parity.py                    Compares vectors of a running service with the catalog
   release.py                   A released model version as a folder in S3: its layout, writing it, reading and verifying it
@@ -2518,6 +3295,14 @@ src/embedding_service/
     released_version.py        Prints the version "champion" points to (used by "make deploy")
     publish.py                 Copies a model version from the registry to S3 (used by "make publish")
     published.py               Checks that a model version is in S3 (used by "make deploy ON=aws")
+    products_table.py          Step 1 on Databricks: the product table as a Delta table (used by "make dbx-products")
+    probe_compute.py           Runs jobs/probe.py on serverless compute and prints what it found (used by "make dbx-probe")
+    embed_on_databricks.py     Step 2 on Databricks: sends the embedding job to serverless compute (used by "make dbx-embed"; VERIFY=1 asks for a check of the stored vectors)
+    compare_embeddings.py      Compares the vectors made on Databricks with the ones made on the laptop (used by "make dbx-parity")
+    train_on_databricks.py     Step 3 on Databricks: sends the training step to serverless compute (used by "make dbx-train")
+    promote_on_databricks.py   Moves "champion" in Unity Catalog, or shows the versions (used by "make dbx-promote", "make dbx-model")
+    pipeline_results.py        Prints what the tasks of the pipeline job did in their last run (used by "make dbx-run")
+    benchmark_on_databricks.py Sends the embedding benchmark to serverless compute and compares it with the laptop's
   service/
     __init__.py                Limits library thread pools before they are loaded
     app.py                     FastAPI application: startup, endpoints

@@ -8,6 +8,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from embedding_service import release
+from embedding_service.config import SCHEMA_ENV
 from embedding_service.lineage import file_sha256
 
 
@@ -48,6 +49,7 @@ def no_model_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests decide where models come from, not the shell they are run in."""
     monkeypatch.delenv(release.MODEL_STORE_ENV, raising=False)
     monkeypatch.delenv(release.MODEL_VERSION_ENV, raising=False)
+    monkeypatch.delenv(SCHEMA_ENV, raising=False)
 
 
 CATALOG_VECTORS = np.array([[1.0, 0.0], [0.6, 0.8], [0.0, 1.0], [-1.0, 0.0]], dtype=np.float32)

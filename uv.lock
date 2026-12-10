@@ -1035,6 +1035,7 @@ dev = [
     { name = "ruff" },
 ]
 pipeline = [
+    { name = "databricks-sdk" },
     { name = "huggingface-hub" },
     { name = "mlflow" },
 ]
@@ -1064,6 +1065,7 @@ dev = [
     { name = "ruff" },
 ]
 pipeline = [
+    { name = "databricks-sdk", specifier = ">=0.172.0" },
     { name = "huggingface-hub", specifier = ">=2.6.0" },
     { name = "mlflow", specifier = ">=3.18.0" },
 ]

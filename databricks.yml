@@ -1,0 +1,129 @@
+# The pipeline on Databricks, declared: one job with two tasks.
+#
+# "databricks bundle deploy" copies the code to the workspace and creates or
+# updates the job to match this file; "databricks bundle run pipeline" starts
+# it. The workspace is not named here: it comes from the CLI profile
+# (make dbx-deploy passes it), so the same file deploys to any workspace.
+bundle:
+  name: embedding-service
+
+# What differs between the targets is a variable; each target sets it below.
+variables:
+  schema:
+    description: Schema in Unity Catalog the job reads and writes (tables, volume, model)
+  max_products:
+    description: Embed only the first so many products; 0 embeds all
+    default: "0"
+  experiment:
+    description: Workspace path of the MLflow experiment the training runs go to
+  git_dirty:
+    description: Whether the working tree had uncommitted changes at deploy time (make dbx-deploy sets it)
+    default: unknown
+
+# Only what the tasks run is copied, as only that is copied into the image.
+sync:
+  paths:
+    - src
+    - jobs
+    - params.yaml
+
+resources:
+  jobs:
+    pipeline:
+      name: embedding-service-pipeline
+      description: Embeds the product table and trains the category classifier on the vectors
+      max_concurrent_runs: 1
+
+      # When the job runs: when the product table gets a new version, not by
+      # the clock. A run that finds nothing to do still costs over a minute of
+      # compute, so asking every hour would mostly pay for "nothing". The
+      # trigger waits until the table has been quiet for a minute: a load in
+      # several commits starts one run, not several. The tasks write other
+      # tables than the one watched, so a run cannot start the next one.
+      # In the development target the mode pauses this: a copy never starts
+      # by itself.
+      trigger:
+        table_update:
+          table_names:
+            - workspace.${var.schema}.products
+          wait_after_last_change_seconds: 60
+
+      tasks:
+        - task_key: embed
+          environment_key: embed
+          spark_python_task:
+            python_file: jobs/embed_products.py
+            parameters:
+              - --root
+              - ${workspace.file_path}
+              - --result
+              - /Volumes/workspace/${var.schema}/landing/runs/embed.json
+              - --schema
+              - ${var.schema}
+              - --max-products
+              - ${var.max_products}
+
+        # Starts only after the vectors are there, and only if that task succeeded.
+        - task_key: train
+          depends_on:
+            - task_key: embed
+          environment_key: train
+          spark_python_task:
+            python_file: jobs/train_classifier.py
+            parameters:
+              - --root
+              - ${workspace.file_path}
+              - --result
+              - /Volumes/workspace/${var.schema}/landing/runs/train.json
+              - --schema
+              - ${var.schema}
+              - --experiment
+              - ${var.experiment}
+              - --git-commit
+              - ${bundle.git.commit}
+              - --git-dirty
+              - ${var.git_dirty}
+
+      # Serverless compute has no image of ours. Each task names an environment:
+      # a numbered base (Python and the platform's libraries) and what is added.
+      # tests/test_bundle.py keeps these lines equal to the lock file.
+      environments:
+        - environment_key: embed
+          spec:
+            environment_version: "6"
+            dependencies:
+              - --extra-index-url https://download.pytorch.org/whl/cpu
+              - sentence-transformers==6.3.0
+              - transformers==5.26.0
+              - torch==2.15.0+cpu
+        - environment_key: train
+          spec:
+            environment_version: "6"
+            dependencies:
+              - scikit-learn==1.9.1
+
+targets:
+  # A copy of the job for the person who deploys it: the name gets a prefix
+  # with their user name and the files go to a folder of their own. The data
+  # is separate as well: a schema for development, and a sample of the
+  # products, so a change is tried in minutes and touches nothing shared.
+  dev:
+    mode: development
+    default: true
+    variables:
+      schema: embedding_service_dev
+      max_products: "2000"
+      experiment: ${workspace.root_path}/product-embeddings
+
+  # The one copy everybody depends on: no prefix, the whole product table.
+  # Production mode refuses a target without a root path of its own. The path
+  # is in the folder of whoever deploys: in a team that is one identity, the
+  # service principal of the CI pipeline, and nobody else can write there.
+  # (/Workspace/Shared would be one place too, but every user can write to it.)
+  prod:
+    mode: production
+    workspace:
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      schema: embedding_service
+      experiment: /Users/${workspace.current_user.userName}/embedding-service/product-embeddings

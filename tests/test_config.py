@@ -33,3 +33,16 @@ def test_unknown_key_fails(tmp_path):
     path.write_text(broken)
     with pytest.raises(TypeError):
         load_params(path)
+
+
+def test_another_schema_can_be_named_by_the_caller_or_the_environment(monkeypatch):
+    from embedding_service.config import SCHEMA_ENV
+
+    assert load_params().databricks.schema == "embedding_service"
+    assert load_params(schema="embedding_service_dev").databricks.schema == "embedding_service_dev"
+    monkeypatch.setenv(SCHEMA_ENV, "from_the_shell")
+    assert load_params().databricks.schema == "from_the_shell"
+    # The caller knows better than the shell it was started from.
+    assert load_params(schema="named").databricks.schema == "named"
+    # Only the schema moves: the tables keep their names.
+    assert load_params().databricks.products_table == "products"

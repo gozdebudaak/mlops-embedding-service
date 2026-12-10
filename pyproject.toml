@@ -34,6 +34,8 @@ dependencies = [
 # The offline pipeline and the local MLflow UI: dataset download and the full
 # MLflow package (tracking server, UI, SQLite store).
 pipeline = [
+    # The Databricks client: Unity Catalog, volumes, SQL statements.
+    "databricks-sdk>=0.172.0",
     "huggingface-hub>=2.6.0",
     "mlflow>=3.18.0",
 ]
