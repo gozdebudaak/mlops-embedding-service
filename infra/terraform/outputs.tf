@@ -7,6 +7,11 @@ output "region" {
   value       = var.region
 }
 
+output "cluster_name" {
+  description = "Name of the EKS cluster"
+  value       = aws_eks_cluster.this.name
+}
+
 output "model_bucket" {
   description = "Name of the bucket that holds the released models"
   value       = aws_s3_bucket.models.bucket

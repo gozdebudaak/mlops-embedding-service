@@ -1938,6 +1938,97 @@ Not done:
 - The registry itself on AWS (a server, a database, its own bucket). Here it
   stays on the laptop, and the bucket holds only what was released.
 
+### Cluster
+
+```bash
+make tf-plan           # 15 resources to add; read it before the next line
+make tf-apply          # about 12 minutes; from here on the account is charged by the hour
+make eks-kubeconfig    # the context "eks-embedding" for kubectl
+kubectl --context eks-embedding get nodes
+```
+
+What the local cluster was made of, and what takes its place on AWS:
+
+| In kind | On AWS (`infra/terraform/vpc.tf`, `eks.tf`) |
+|---|---|
+| The network of Docker | A VPC with two public subnets in two availability zones, and an internet gateway |
+| The control-plane container | The EKS control plane: API server and etcd, run and patched by AWS, in an account of AWS |
+| Two worker containers | A managed node group: two EC2 machines of this account, created from an image of AWS and replaced by AWS when one fails |
+| Pod addresses of a network inside the node | Pod addresses of the VPC itself (the VPC CNI plugin): a pod is reachable in the VPC like a machine |
+| A client certificate in `~/.kube/config` | No secret in the file. kubectl asks the AWS CLI for a token made from the current AWS credentials; EKS knows which AWS identities may do what ("access entries") |
+| `kind load` | The node pulls from ECR, with the rights of its own role |
+
+| Decision | Why |
+|---|---|
+| Kubernetes 1.37 | The version of the local cluster. In standard support until December 2027; a cluster on a version past that date costs 0.50 USD per hour for extended support on top |
+| Nodes: 2 × `c7g.xlarge` (4 CPUs, 8 GiB, arm64) | The image is built for arm64. A pod asks for a whole CPU and the system pods of a node take part of one, so a node with 2 CPUs holds one pod of the service and a node with 4 holds three. Two nodes hold the five pods the autoscaler may ask for, the load generator and the monitoring |
+| Not a burstable type (`t4g`) | A burstable machine is fast until its credits are used up and slow after. A load test on it measures the credits |
+| On-demand, not Spot | Spot machines cost about a third and can be taken back with two minutes of warning. Wrong for a test whose numbers should mean something; right for stateless pods in production, with more than one machine type |
+| Public subnets, no NAT gateway | A NAT gateway costs about as much per day as a node. The nodes have public addresses to reach ECR and S3; their security group lets in traffic from the cluster only |
+| The API server is reachable from the internet | So that kubectl on a laptop reaches it. It answers only to AWS identities the cluster knows. `api_allowed_cidrs` can limit the addresses |
+| Access through access entries (`authentication_mode = "API"`) | Who may use the cluster is kept in EKS, not in a ConfigMap inside the cluster that one wrong edit locks everybody out of |
+| The node role may pull images and nothing more of ours | The right to read the model bucket goes to the pods of the service, not to everything that runs on a node (next step) |
+| A fixed number of nodes | No Cluster Autoscaler and no Karpenter: the pod autoscaler adds pods, nothing adds machines |
+
+What it costs, from the AWS price list for `eu-central-1` on the day it was
+written (on-demand, without tax):
+
+| | Per hour | Per day |
+|---|---|---|
+| EKS control plane | 0.1000 USD | 2.40 USD |
+| 2 × `c7g.xlarge` | 0.3298 USD | 7.92 USD |
+| 2 public IPv4 addresses | 0.0100 USD | 0.24 USD |
+| 2 × 20 GiB disk (gp3) | 0.0052 USD | 0.13 USD |
+| **Total** | **0.445 USD** | **10.68 USD** |
+
+A third node adds 4.14 USD per day. The VPC, the subnets, the internet
+gateway and the IAM roles cost nothing. The meter runs whether pods run or
+not, and stops with `make tf-destroy`.
+
+Tried, with the cluster created:
+
+| Tried | Result |
+|---|---|
+| `make tf-apply` | 15 resources in about 10 minutes: the control plane 8 min 25 s, the node group 1 min 17 s |
+| The cluster, read back from AWS | `ACTIVE`, version 1.37, authentication `API`, an OIDC issuer (used in the next step) |
+| The nodes | Two, `Ready`, v1.37.3, arm64, Amazon Linux 2023, one in each zone. Each offers 3920m CPU, 6.6 GiB and 58 pod addresses |
+| What runs before anything is deployed | `aws-node` (the VPC CNI) and `kube-proxy` on each node, two `coredns`. They ask for 150m CPU on one node and 350m on the other, so each node has room for three pods of the service |
+| Pod addresses | `coredns` has 10.0.1.29 and 10.0.1.144: addresses of the subnet of its node, not of a network inside the node |
+| The firewall of the nodes (their security group) | One inbound rule: everything from members of the same group. Nothing from the internet, although the nodes have public addresses |
+| Who may use the cluster (access entries) | Three: the administrator role that created it, the service role of EKS, the role of the nodes |
+| A pod asks the metadata service of its node for the node's credentials | Time-out. The same request from a pod on the node's own network (`hostNetwork: true`) is answered and names the role `embedding-service-eks-node` |
+
+Found by running it:
+
+- A pod cannot take the role of its node. The node image answers its
+  metadata service only to callers one network hop away (hop limit 1), and a
+  pod is two hops away. The right to read the model bucket therefore cannot
+  come from the node role by accident, and it must not: every pod on the
+  node, of every team, would have it. It goes to the pods of the service, by
+  name (next step).
+- The machines do not carry the `Project` tag. They are created by the node
+  group, not by Terraform, and are tagged `eks:cluster-name`. The check of
+  the last step has to look for both tags.
+- The cluster is created with the upgrade policy `EXTENDED`: when version
+  1.37 leaves standard support, the cluster stays on it and is charged for
+  extended support. With `STANDARD` it would be upgraded instead. Not
+  changed here: the cluster lives for two days.
+- The three system components are installed once by EKS and then left alone
+  ("self-managed"). Nobody upgrades them with the cluster. In production
+  they are declared as EKS add-ons with a version.
+- Both `coredns` pods were placed on the same node. With that node gone,
+  names in the cluster do not resolve until they are started elsewhere.
+
+Not done:
+
+- Private subnets with a NAT gateway or VPC endpoints.
+- A private API server, or one limited to known addresses.
+- Machines that are added when pods do not fit (Karpenter).
+- Logs of the control plane in CloudWatch, and encryption of Kubernetes
+  secrets with a key of our own.
+- More than one node group (the load generator runs next to the service it
+  measures, as it did locally).
+
 ## Project layout
 
 ```
@@ -1963,6 +2054,8 @@ infra/terraform/               The AWS resources, described with Terraform
   variables.tf                 Settings
   ecr.tf                       The image repository
   s3.tf                        The bucket of the released models
+  vpc.tf                       The network of the cluster: VPC, two public subnets, internet gateway
+  eks.tf                       The EKS cluster, its nodes and the IAM roles of both
   outputs.tf                   What Terraform created, for the Makefile to read
 charts/embedding-service/      Helm chart of the inference service
   Chart.yaml                   Name and version of the chart

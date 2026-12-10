@@ -1,6 +1,6 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
 	cluster cluster-registry cluster-load deploy rollback model-version forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp cluster-delete \
-	tf-init tf-plan tf-apply tf-destroy image-push publish serve-released lint format test check
+	tf-init tf-plan tf-apply tf-destroy eks-kubeconfig image-push publish serve-released lint format test check
 
 help: ## Show the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
@@ -268,6 +268,22 @@ tf-apply: ## Create or change the AWS resources (asks before it does)
 
 tf-destroy: ## Delete every AWS resource of the main configuration (asks before it does)
 	$(TF) destroy
+
+# kubectl finds a cluster through a "context" in ~/.kube/config: an address, a
+# way to sign in and a name. This writes the context of the cluster on AWS,
+# named "eks-embedding", next to the ones that are there. Signing in is done
+# by the AWS CLI with the current credentials each time kubectl runs, so the
+# file holds no password and no token.
+#
+# The command also makes the new context the current one. Every kubectl and
+# helm command of this Makefile names its context, so nothing here depends on
+# which one is current.
+EKS_CONTEXT = eks-embedding
+EKS_CLUSTER = $(shell $(TF) output -raw cluster_name 2>/dev/null)
+
+eks-kubeconfig: ## Add the cluster on AWS to ~/.kube/config as the context "eks-embedding"
+	@test -n "$(EKS_CLUSTER)" || { echo 'No cluster: sign in to AWS, then run "make tf-init" and "make tf-apply".'; exit 1; }
+	aws eks update-kubeconfig --name $(EKS_CLUSTER) --region $(ECR_REGION) --alias $(EKS_CONTEXT)
 
 # The address of the repository comes from Terraform, which created it:
 # <account>.dkr.ecr.<region>.amazonaws.com/embedding-service. The part before
