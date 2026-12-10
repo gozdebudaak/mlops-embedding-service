@@ -12,6 +12,11 @@ output "cluster_name" {
   value       = aws_eks_cluster.this.name
 }
 
+output "model_reader_role_arn" {
+  description = "ARN of the role the pods of the service read the model bucket with"
+  value       = aws_iam_role.model_reader.arn
+}
+
 output "model_bucket" {
   description = "Name of the bucket that holds the released models"
   value       = aws_s3_bucket.models.bucket

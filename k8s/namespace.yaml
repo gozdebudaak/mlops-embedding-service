@@ -1,0 +1,11 @@
+# The namespace of the service, in every cluster it is deployed to.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: embedding
+  labels:
+    # Pod Security Admission, a part of the API server: a pod that does not
+    # meet the "restricted" standard (non-root, no privilege escalation, no
+    # capabilities, a seccomp profile) is refused in this namespace. The
+    # security context of a pod is then not left to whoever writes it.
+    pod-security.kubernetes.io/enforce: restricted

@@ -6,19 +6,10 @@
 # containers. If the registry moves (into the cluster, to another host), only
 # this file changes; the pods keep calling "mlflow".
 #
+# The namespace is in k8s/namespace.yaml and has to exist first.
+#
 # Local environment only. The MLflow server must allow the host name "mlflow"
 # (see --allowed-hosts in the Makefile).
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: embedding
-  labels:
-    # Pod Security Admission, a part of the API server: a pod that does not
-    # meet the "restricted" standard (non-root, no privilege escalation, no
-    # capabilities, a seccomp profile) is refused in this namespace. The
-    # security context of a pod is then not left to whoever writes it.
-    pod-security.kubernetes.io/enforce: restricted
----
 apiVersion: v1
 kind: Service
 metadata:

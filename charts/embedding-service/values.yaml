@@ -42,9 +42,20 @@ model:
   # The pods do not read the "champion" alias; the deploy does, once
   # ("make deploy"), and writes the answer here.
   version: ""
+  # Address of the bucket of the released models, as "s3://<bucket>/releases".
+  # Set on AWS: the pods then read the folder of their version from it and
+  # never call the registry. Empty (the local cluster): the registry is used.
+  store: ""
+
+serviceAccount:
+  # ARN of the IAM role the pods read the model bucket with (on AWS; an
+  # output of Terraform). It is a name, not a secret. Empty in the local
+  # cluster, where there is no AWS identity to give.
+  roleArn: ""
 
 mlflow:
-  # Address of the model registry as a pod sees it.
+  # Address of the model registry as a pod sees it. Not used when
+  # "model.store" is set.
   trackingUri: http://mlflow:5001
 
 # One model call at a time on one thread uses about one core; the process

@@ -1,6 +1,6 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
-	cluster cluster-registry cluster-load deploy rollback model-version forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp cluster-delete \
-	tf-init tf-plan tf-apply tf-destroy eks-kubeconfig image-push publish serve-released lint format test check
+	cluster cluster-registry cluster-load deploy rollback model-version forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp undeploy cluster-delete \
+	aws-credentials tf-init tf-plan tf-apply tf-destroy aws-leftovers eks-kubeconfig image-push publish serve-released lint format test check
 
 help: ## Show the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
@@ -63,11 +63,20 @@ run-image: ## Run the image on http://127.0.0.1:8000 (needs "make mlflow-ui")
 		-e MLFLOW_TRACKING_URI=http://host.docker.internal:$(MLFLOW_PORT) \
 		$(IMAGE)
 
-# The local cluster is named, and every command names its kubectl context
-# ("kind-" plus the cluster name), so that nothing is ever sent to another
-# cluster that kubectl happens to point at.
+# Two clusters can be the target of the commands below: the local one (kind,
+# the default) and the one on AWS ("make deploy ON=aws"). Every command names
+# its kubectl context, "kind-" plus the cluster name or "eks-embedding", so
+# that nothing is ever sent to a cluster that kubectl happens to point at.
+ON ?= local
 CLUSTER ?= embedding
-KUBECTL = kubectl --context kind-$(CLUSTER)
+ifeq ($(ON),aws)
+CONTEXT = $(EKS_CONTEXT)
+else ifeq ($(ON),local)
+CONTEXT = kind-$(CLUSTER)
+else
+$(error ON is "$(ON)": it must be "local" or "aws")
+endif
+KUBECTL = kubectl --context $(CONTEXT)
 
 cluster: ## Create the local Kubernetes cluster (kind, three nodes)
 	kind create cluster --name $(CLUSTER) --config k8s/kind-cluster.yaml --wait 120s
@@ -79,7 +88,7 @@ cluster: ## Create the local Kubernetes cluster (kind, three nodes)
 # and a Service named "mlflow" in it, so that pods can call the registry by a
 # name that belongs to the cluster.
 cluster-registry: ## Give the MLflow server on the laptop a name in the cluster
-	$(KUBECTL) apply -f k8s/mlflow-external.yaml
+	$(KUBECTL) apply -f k8s/namespace.yaml -f k8s/mlflow-external.yaml
 
 # There is no registry yet, so the image is copied into the image store of
 # each worker node. Pods never run on the control-plane node.
@@ -105,17 +114,44 @@ cluster-load: ## Copy the image to the worker nodes of the local cluster
 # objects, that is after "make monitoring". In the same way the autoscaler is
 # part of the release when the cluster offers the metrics API, that is after
 # "make metrics-server".
+#
+# The chart is the same for both clusters; what differs is three values, and
+# on AWS all three come from Terraform: where the image is pulled from (ECR,
+# not the image store of the node), where the model is read from (S3, not the
+# registry on the laptop) and which IAM role the pods ask for. The image of
+# IMAGE_TAG must be in ECR ("make image-push") and the model version in S3
+# ("make publish"). Both are checked before anything is sent to the cluster:
+# a pod without its image or its model can never become ready, and without
+# the check the deploy says so only after waiting 3 minutes for it. Applying
+# the namespace again changes nothing.
 RELEASE ?= embedding-service
 CHART = charts/embedding-service
-HELM = helm --kube-context kind-$(CLUSTER) --namespace embedding
-MODEL_VERSION ?= $(shell uv run python -m embedding_service.pipeline.released_version)
+HELM = helm --kube-context $(CONTEXT) --namespace embedding
+ifeq ($(ON),aws)
+AWS_VALUES = --set image.repository=$(ECR_REPOSITORY) \
+		--set model.store=$(MODEL_STORE) \
+		--set serviceAccount.roleArn=$(MODEL_READER_ROLE)
+endif
+# One attempt and five seconds for that question: without them a registry
+# that is not running keeps the command waiting for minutes.
+ASK_REGISTRY = MLFLOW_HTTP_REQUEST_MAX_RETRIES=0 MLFLOW_HTTP_REQUEST_TIMEOUT=5 \
+	uv run python -m embedding_service.pipeline.released_version 2>/dev/null
+MODEL_VERSION ?= $(shell $(ASK_REGISTRY))
 PROMETHEUS_OPERATOR ?= $(shell $(KUBECTL) get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1 && echo true || echo false)
 AUTOSCALING ?= $(shell $(KUBECTL) get apiservice v1beta1.metrics.k8s.io >/dev/null 2>&1 && echo true || echo false)
 
-deploy: ## Install or upgrade the Helm release of the service in the local cluster
+deploy: ## Install or upgrade the Helm release of the service (ON=aws: in the cluster on AWS)
+	@test -n "$(MODEL_VERSION)" || { echo 'No model version: the registry does not answer ("make mlflow-ui"). Or name one: make deploy MODEL_VERSION=3'; exit 1; }
+	@test "$(ON)" != aws || test -n "$(MODEL_READER_ROLE)" || { echo 'Terraform knows no role for the pods: run "make tf-init", then "make tf-apply".'; exit 1; }
+	@test "$(ON)" != aws || aws ecr describe-images --repository-name $(notdir $(ECR_REPOSITORY)) --region $(ECR_REGION) \
+		--image-ids imageTag=$(IMAGE_TAG) >/dev/null 2>&1 || \
+		{ echo 'No image with the tag "$(IMAGE_TAG)" in ECR: run "make image" and "make image-push" for that commit.'; exit 1; }
+	@test "$(ON)" != aws || uv run python -m embedding_service.pipeline.published --store $(MODEL_STORE) --version $(MODEL_VERSION)
+	$(KUBECTL) apply -f k8s/namespace.yaml
 	$(HELM) upgrade --install $(RELEASE) $(CHART) \
 		--set image.tag=$(IMAGE_TAG) \
 		--set-string model.version=$(MODEL_VERSION) \
+		$(AWS_VALUES) \
 		--set metrics.serviceMonitor.enabled=$(PROMETHEUS_OPERATOR) \
 		--set metrics.prometheusRule.enabled=$(PROMETHEUS_OPERATOR) \
 		--set autoscaling.enabled=$(AUTOSCALING) \
@@ -126,7 +162,8 @@ deploy: ## Install or upgrade the Helm release of the service in the local clust
 # a new one with the old content, so "helm history" shows the release and the
 # way back. Helm keeps the old revisions in the cluster, so the command asks
 # nothing of the registry or of this repository. The pods it starts still
-# load their model from the registry, like every pod.
+# load their model like every pod: from the registry, or on AWS from S3,
+# where the folder of the old version is still there.
 #
 # It does not change the registry. "champion" still points to the version
 # that was taken back, and the next "make deploy" would release it again.
@@ -138,7 +175,11 @@ rollback: ## Put the release back to the revision before the last one
 model-version: ## Show the model version the pods run and the one "make deploy" would release
 	@running=$$($(KUBECTL) -n embedding get deployment $(RELEASE) \
 		-o jsonpath='{.spec.template.metadata.labels.model-version}'); \
-	champion=$$(uv run python -m embedding_service.pipeline.released_version); \
+	champion=$$($(ASK_REGISTRY)); \
+	if test -z "$$champion"; then \
+		echo "The pods run version $$running. The registry does not answer (\"make mlflow-ui\"), so \"champion\" is not known."; \
+		exit 0; \
+	fi; \
 	echo "The pods run version $$running. \"champion\" in the registry is version $$champion."; \
 	if test "$$running" != "$$champion"; then \
 		echo "They differ: the next \"make deploy\" releases version $$champion."; \
@@ -151,16 +192,17 @@ model-version: ## Show the model version the pods run and the one "make deploy" 
 forward: ## Reach the service in the cluster on http://127.0.0.1:8000
 	$(KUBECTL) -n embedding port-forward service/embedding-service 8000:80
 
-# Prometheus for the local cluster, from the community chart
-# "kube-prometheus-stack" with most of its parts switched off
-# (k8s/monitoring-values.yaml). The chart version is pinned: the same command
+# Prometheus and Grafana, from the community chart "kube-prometheus-stack"
+# with most of its parts switched off (k8s/monitoring-values.yaml). The same
+# values serve both clusters: the dashboard and the alerts of the service
+# then read the same series in both. The chart version is pinned: the same command
 # installs the same thing next month. It lives in a namespace of its own, so
 # removing it ("helm uninstall monitoring -n monitoring") touches nothing of
 # the service.
 MONITORING_CHART_VERSION ?= 94.5.0
 
-monitoring: ## Install Prometheus and Grafana in the local cluster (namespace "monitoring")
-	helm --kube-context kind-$(CLUSTER) upgrade --install monitoring kube-prometheus-stack \
+monitoring: ## Install Prometheus and Grafana in the cluster (namespace "monitoring")
+	helm --kube-context $(CONTEXT) upgrade --install monitoring kube-prometheus-stack \
 		--repo https://prometheus-community.github.io/helm-charts \
 		--version $(MONITORING_CHART_VERSION) \
 		--namespace monitoring --create-namespace \
@@ -171,14 +213,21 @@ monitoring: ## Install Prometheus and Grafana in the local cluster (namespace "m
 # autoscaler and for "kubectl top" (k8s/metrics-server-values.yaml). It
 # belongs to the cluster, not to the service, so it is installed into
 # kube-system, once.
+#
+# The values file holds one setting, and it is for kind alone: do not check
+# the certificates of the kubelets. On AWS the chart is installed as it is,
+# and the certificates are checked.
 METRICS_SERVER_CHART_VERSION ?= 3.14.0
+ifeq ($(ON),local)
+METRICS_SERVER_VALUES = --values k8s/metrics-server-values.yaml
+endif
 
-metrics-server: ## Install metrics-server in the local cluster (needed by the autoscaler)
-	helm --kube-context kind-$(CLUSTER) upgrade --install metrics-server metrics-server \
+metrics-server: ## Install metrics-server in the cluster (needed by the autoscaler)
+	helm --kube-context $(CONTEXT) upgrade --install metrics-server metrics-server \
 		--repo https://kubernetes-sigs.github.io/metrics-server/ \
 		--version $(METRICS_SERVER_CHART_VERSION) \
 		--namespace kube-system \
-		--values k8s/metrics-server-values.yaml \
+		$(METRICS_SERVER_VALUES) \
 		--wait --timeout 3m
 
 prometheus: ## Reach Prometheus in the cluster on http://127.0.0.1:9090
@@ -236,6 +285,23 @@ loadtest: ## Send RATE requests per second to the service for DURATION, from ins
 loadtest-ramp: LOADTEST_SCRIPT = ramp.js
 loadtest-ramp: loadtest ## Grow the traffic from START to PEAK requests per second, hold it, and let it fall
 
+# The way down for the cluster on AWS starts here, not at "make tf-destroy".
+# Terraform deletes what it created. A Service of type LoadBalancer or a
+# PersistentVolumeClaim makes the cluster create a load balancer or a disk
+# in AWS that Terraform has never heard of: deleting the cluster does not
+# delete them, they go on costing money, and the load balancer sits in the
+# VPC and keeps Terraform from deleting it. Removing the releases while the
+# cluster is alive lets the cluster take back what it created. The two lists
+# at the end must be empty before the cluster goes.
+undeploy: ## Remove the three Helm releases from the cluster and show what would outlive it
+	$(HELM) uninstall embedding-service --ignore-not-found --wait --timeout 3m
+	helm --kube-context $(CONTEXT) --namespace monitoring uninstall monitoring --ignore-not-found --wait --timeout 3m
+	helm --kube-context $(CONTEXT) --namespace kube-system uninstall metrics-server --ignore-not-found --wait --timeout 3m
+	@echo "Services with a load balancer (expected: none):"
+	@$(KUBECTL) get services --all-namespaces --field-selector spec.type=LoadBalancer
+	@echo "Volumes (expected: none):"
+	@$(KUBECTL) get persistentvolumes
+
 cluster-delete: ## Delete the local cluster and everything in it
 	kind delete cluster --name $(CLUSTER)
 
@@ -253,21 +319,46 @@ AWS_ACCOUNT = $(shell aws sts get-caller-identity --query Account --output text 
 # name; change both together.
 TF_STATE_BUCKET = embedding-service-tfstate-$(AWS_ACCOUNT)
 
+# Every target that talks to AWS checks this first. "export" holds for one
+# terminal only, so a new terminal has no profile, and without this check the
+# targets below would report what they could not read (no cluster, no bucket)
+# instead of why.
+aws-credentials:
+	@test -n "$(AWS_ACCOUNT)" || { echo 'No AWS credentials in this terminal. Run "export AWS_PROFILE=<your profile>", and "aws sso login" if the sign-in has expired.'; exit 1; }
+
+# With ON=aws, kubectl and helm sign in to the cluster through the AWS CLI,
+# so every target needs the credentials, not only the ones named "tf-".
+ifeq ($(ON),aws)
+ifeq ($(AWS_ACCOUNT),)
+$(error No AWS credentials in this terminal. Run "export AWS_PROFILE=<your profile>", and "aws sso login" if the sign-in has expired)
+endif
+endif
+
 # Needed once per checkout, and again when the providers or the backend
 # change. It downloads the providers and tells Terraform where the state is.
-tf-init: ## Connect the Terraform project to its state in S3
-	@test -n "$(AWS_ACCOUNT)" || { echo 'No AWS credentials: set AWS_PROFILE, then run "aws sso login".'; exit 1; }
+tf-init: aws-credentials ## Connect the Terraform project to its state in S3
 	$(TF) init -backend-config="bucket=$(TF_STATE_BUCKET)"
 
-tf-plan: ## Show what Terraform would change in AWS (changes nothing)
+tf-plan: aws-credentials ## Show what Terraform would change in AWS (changes nothing)
 	$(TF) plan
 
 # Terraform shows the plan again and waits for "yes" before it does anything.
-tf-apply: ## Create or change the AWS resources (asks before it does)
+tf-apply: aws-credentials ## Create or change the AWS resources (asks before it does)
 	$(TF) apply
 
-tf-destroy: ## Delete every AWS resource of the main configuration (asks before it does)
+# Run "make undeploy ON=aws" first, and "make aws-leftovers" afterwards. The
+# model bucket and the image repository go too, with their content
+# (force_destroy, force_delete): both can be filled again from this
+# repository with "make publish" and "make image-push". The bucket of the
+# Terraform state belongs to infra/terraform/bootstrap and stays.
+tf-destroy: aws-credentials ## Delete every AWS resource of the main configuration (asks before it does)
 	$(TF) destroy
+
+# "Destroy complete" is Terraform's answer about what Terraform created. This
+# asks AWS instead: by name, by tag and by what still sits in the VPC. It
+# does not read the Terraform outputs, which are empty after a destroy.
+aws-leftovers: aws-credentials ## List what the project still has in AWS (after "make tf-destroy": nothing)
+	@sh infra/aws-leftovers.sh
 
 # kubectl finds a cluster through a "context" in ~/.kube/config: an address, a
 # way to sign in and a name. This writes the context of the cluster on AWS,
@@ -281,8 +372,8 @@ tf-destroy: ## Delete every AWS resource of the main configuration (asks before 
 EKS_CONTEXT = eks-embedding
 EKS_CLUSTER = $(shell $(TF) output -raw cluster_name 2>/dev/null)
 
-eks-kubeconfig: ## Add the cluster on AWS to ~/.kube/config as the context "eks-embedding"
-	@test -n "$(EKS_CLUSTER)" || { echo 'No cluster: sign in to AWS, then run "make tf-init" and "make tf-apply".'; exit 1; }
+eks-kubeconfig: aws-credentials ## Add the cluster on AWS to ~/.kube/config as the context "eks-embedding"
+	@test -n "$(EKS_CLUSTER)" || { echo 'Terraform knows no cluster: run "make tf-init", then "make tf-apply".'; exit 1; }
 	aws eks update-kubeconfig --name $(EKS_CLUSTER) --region $(ECR_REGION) --alias $(EKS_CONTEXT)
 
 # The address of the repository comes from Terraform, which created it:
@@ -301,8 +392,8 @@ ECR_REGION = $(shell $(TF) output -raw region 2>/dev/null)
 #
 # The password for the registry is a token that AWS makes from the current
 # credentials; it is valid for 12 hours and is piped to docker, never shown.
-image-push: ## Push the image of this commit to the registry on AWS (ECR)
-	@test -n "$(ECR_REPOSITORY)" || { echo 'No repository address: sign in to AWS, then run "make tf-init" and "make tf-apply".'; exit 1; }
+image-push: aws-credentials ## Push the image of this commit to the registry on AWS (ECR)
+	@test -n "$(ECR_REPOSITORY)" || { echo 'Terraform knows no image repository: run "make tf-init", then "make tf-apply".'; exit 1; }
 	@case "$(IMAGE_TAG)" in *-dirty-*) echo 'The working tree has uncommitted changes ($(IMAGE_TAG)). Commit first, then "make image image-push".'; exit 1;; esac
 	aws ecr get-login-password --region $(ECR_REGION) | docker login --username AWS --password-stdin $(ECR_REGISTRY)
 	docker tag $(IMAGE) $(ECR_REPOSITORY):$(IMAGE_TAG)
@@ -313,21 +404,25 @@ image-push: ## Push the image of this commit to the registry on AWS (ECR)
 MODEL_BUCKET = $(shell $(TF) output -raw model_bucket 2>/dev/null)
 MODEL_STORE = s3://$(MODEL_BUCKET)/releases
 
+# The role the pods of the service read that bucket with (infra/terraform/
+# irsa.tf). "make deploy ON=aws" writes its name on their service account.
+MODEL_READER_ROLE = $(shell $(TF) output -raw model_reader_role_arn 2>/dev/null)
+
 # The registry stays on the laptop; the cluster never calls it. Publishing
 # copies one version out of it: the classifier, the catalog it was trained on
 # and a list of the files with their checksums. A version is published once;
 # running this again for the same version changes nothing.
-publish: ## Copy a model version from the registry to S3: the champion, or VERSION=4 (needs "make mlflow-ui")
-	@test -n "$(MODEL_BUCKET)" || { echo 'No model bucket: sign in to AWS, then run "make tf-init" and "make tf-apply".'; exit 1; }
+publish: aws-credentials ## Copy a model version from the registry to S3: the champion, or VERSION=4 (needs "make mlflow-ui")
+	@test -n "$(MODEL_BUCKET)" || { echo 'Terraform knows no model bucket: run "make tf-init", then "make tf-apply".'; exit 1; }
 	uv run python -m embedding_service.pipeline.publish --store $(MODEL_STORE) $(if $(VERSION),--version $(VERSION))
 
 # The same service as "make serve", started the way a pod on AWS starts it:
 # with the address of the store and a version number, and without a registry.
 # The version is named here and not looked up, because looking it up is the
 # one thing that needs the registry.
-serve-released: ## Run the service with a model from S3, no registry: make serve-released VERSION=3
+serve-released: aws-credentials ## Run the service with a model from S3, no registry: make serve-released VERSION=3
 	@test -n "$(VERSION)" || { echo 'Name the version: make serve-released VERSION=3'; exit 1; }
-	@test -n "$(MODEL_BUCKET)" || { echo 'No model bucket: sign in to AWS, then run "make tf-init" and "make tf-apply".'; exit 1; }
+	@test -n "$(MODEL_BUCKET)" || { echo 'Terraform knows no model bucket: run "make tf-init", then "make tf-apply".'; exit 1; }
 	MODEL_STORE=$(MODEL_STORE) MODEL_VERSION=$(VERSION) \
 		uv run uvicorn embedding_service.service.app:app --host 127.0.0.1 --port 8000
 

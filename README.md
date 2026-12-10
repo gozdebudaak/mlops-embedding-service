@@ -2029,6 +2029,434 @@ Not done:
 - More than one node group (the load generator runs next to the service it
   measures, as it did locally).
 
+### Pod identity
+
+```bash
+make tf-apply    # 3 resources: the OIDC provider, a role, its policy (no cost)
+```
+
+A pod of the service has to read the model bucket. A key in a Secret would
+be a password that never expires, can be copied, and has to be rotated by
+somebody. The node role would give the right to every pod on the node, and
+pods cannot reach it anyway (see [Cluster](#cluster)). What is left is to
+give the right to the identity the pod already has in Kubernetes: its
+service account ("IAM roles for service accounts", IRSA).
+
+How a pod gets from a service account to S3:
+
+1. The chart creates the service account `embedding-service` with an
+   annotation that names an IAM role (`templates/serviceaccount.yaml`).
+2. When a pod of that account is created, EKS adds two things to it: a token
+   signed by the cluster that says "namespace `embedding`, service account
+   `embedding-service`, meant for AWS", valid for a day and renewed by the
+   kubelet, and the name of the role.
+3. The AWS client in the service sends the token to AWS and asks for the role
+   (`AssumeRoleWithWebIdentity`).
+4. AWS checks the signature against the public keys the cluster publishes
+   (IAM was told to trust this cluster: the OIDC provider), and checks the
+   token against the conditions written on the role (which service account,
+   which namespace).
+5. AWS answers with credentials of the role that are valid for an hour. The
+   client renews them by itself.
+
+The code of the service did not change for this: `boto3` looks for
+credentials in the environment, and finds a profile on a laptop and a token
+in a pod.
+
+| Decision | Why |
+|---|---|
+| A role for the service alone (`infra/terraform/irsa.tf`) | The right is given to one workload. Another pod on the same node has nothing |
+| The role names one service account in one namespace (`sub`) | Without that condition every pod of the cluster could take the role |
+| The role may read `releases/*` in one bucket | It cannot write or delete a release, and reads no other bucket. A pod that is taken over cannot change what the next pod loads |
+| The role may list the bucket | Not needed to read. With it S3 answers "no such file" for a version that was not published; without it the answer is "access denied", which points the person on call at IAM instead of at the missing publish |
+| The pods have a service account of their own, also locally | An identity that nothing else shares. Locally it carries no annotation and no rights |
+| `automountServiceAccountToken: false` stays | The token for the Kubernetes API is still not in the pod. The token for AWS is a different one, with another audience |
+| IRSA, not EKS Pod Identity | Pod Identity is the newer way and needs an agent on every node instead of an OIDC provider. IRSA is what most existing clusters use, and its parts can be read one by one |
+
+Tried in the cluster, with four short pods that each run the AWS command
+line as another identity:
+
+| The pod runs as | Asks for the role | Result |
+|---|---|---|
+| `embedding-service` in the namespace `embedding` (the service account of the chart) | yes, set up by EKS | It is the role `embedding-service-model-reader`. Reads `release.json` of version 3 (2140 bytes). Version 4, which was not published: "404 … does not exist". Writing a file: `AccessDenied`. Listing the buckets of the account: `AccessDenied` |
+| `default` in the same namespace | no | "Unable to locate credentials": nothing was given to it, and the node role is out of reach |
+| `default` in the same namespace, with a token for AWS and the name of the role written into the pod by hand | yes | `AccessDenied` on `AssumeRoleWithWebIdentity`: the token says `system:serviceaccount:embedding:default`, the role asks for another name |
+| `embedding-service` in another namespace, with the same annotation | yes, set up by EKS | `AccessDenied` on `AssumeRoleWithWebIdentity`: the token says `system:serviceaccount:irsa-test:embedding-service` |
+
+Found by running it:
+
+- The annotation is a request, not a right. Anybody who may create a service
+  account can write the role's name on it, and EKS then sets the pod up to
+  ask for the role. Whether the role is given is decided in IAM, by the
+  trust policy, and nowhere in the cluster.
+- EKS adds four variables to the pod (`AWS_ROLE_ARN`,
+  `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_REGION`, `AWS_STS_REGIONAL_ENDPOINTS`)
+  and one file, the token. The token names its audience (`sts.amazonaws.com`)
+  and its service account, and is valid for 24 hours.
+- The token for the Kubernetes API is not in any of the pods:
+  `automountServiceAccountToken: false` and the token for AWS do not get in
+  each other's way.
+- With the right to list the bucket, a version that was not published is
+  reported as missing (404), not as forbidden.
+
+Not done:
+
+- Limits on the bucket side (a bucket policy that names the role), as a
+  second lock next to the policy of the role.
+- A condition on where the request comes from (the VPC), which needs a VPC
+  endpoint for S3.
+
+### Deploy on AWS
+
+```bash
+make deploy ON=aws IMAGE_TAG=3bdad49 MODEL_VERSION=3
+```
+
+The cluster targets of the Makefile (`deploy`, `rollback`, `forward`,
+`loadtest`, ...) go to the local cluster unless `ON=aws` is given. The chart
+is the same for both. What differs is where three things come from, and that
+is three values:
+
+| | Local cluster (kind) | AWS (EKS) |
+|---|---|---|
+| The image | copied to the nodes (`make cluster-load`) | pulled from ECR by the node, with the role of the node (`image.repository`) |
+| The model | the registry on the laptop, by the name `mlflow` | the folder of the version in S3 (`model.store`) |
+| The identity of the pods | a service account without rights | the same service account, with the name of an IAM role (`serviceAccount.roleArn`) |
+| kubectl context | `kind-embedding` | `eks-embedding` |
+
+On AWS all three values are outputs of Terraform, read at deploy time.
+Nothing about the account is in the chart or in this repository.
+
+| Decision | Why |
+|---|---|
+| One chart, differences in values | A template that is only used on AWS is a template that is never tested locally. What was tried on the laptop is what runs in the cloud |
+| `ON=aws` on the same targets, not a second set of targets | A second `deploy-aws` would drift from the first. The switch changes the context and adds three values |
+| The context is named in every command | `aws eks update-kubeconfig` made the cluster on AWS the current context. A `make deploy` without `ON=aws` still goes to the local cluster |
+| The image tag and the model version are named | The deploy of a commit needs its image in ECR and its model version in S3; both were put there by an earlier step (`make image-push`, `make publish`) |
+| No address from the internet | The Service stays inside the cluster and is reached with `make forward ON=aws`. A load balancer costs money per hour and puts an endpoint without authentication on the internet |
+
+Checked before the first deploy: a server-side dry run of the release against
+the cluster (`helm upgrade --install --dry-run=server`) renders the image
+from ECR, the bucket and the role, and is accepted.
+
+Tried, with the release installed:
+
+| Tried | Result |
+|---|---|
+| `make deploy ON=aws IMAGE_TAG=3bdad49 MODEL_VERSION=3`, the first install | Two pods, one on each node, ready 28 s after they were created: 19 s to pull the image (610 MB, from ECR in the same region), 6 s until Python has started, 2 s to load the models, then the next probe |
+| The same start, part by part, on the laptop and in the pod | Classifier from S3: 3.0 s and 1.2 s. Catalog from S3 (31 MB): 15.8 s and 0.5 s. The bucket is in the region of the cluster; the 60 s of the startup probe are far away |
+| What the pods were given | `MODEL_STORE` and `MODEL_VERSION` from the chart; four `AWS_` variables and the token volume from EKS; no token for the Kubernetes API |
+| `/info` through `make forward` | Version 3, `loaded_from_alias: null`, the commit and the data checksum of the training run |
+| `/predict`, the product of the check on the laptop | "Trousers" 0.9594288, on the laptop 0.9594291: the same answer up to the last digit a 32-bit number holds, on another processor |
+| 20 calls through the tunnel | 186 ms median, of which the service needs under 20 ms: the rest is the way from the laptop to Frankfurt and through the API server. All calls reached the same pod |
+| `make deploy ON=aws IMAGE_TAG=abc1234 ...`, a tag that is not in ECR | One new pod, `ErrImagePull` and `ImagePullBackOff` in turn. After 3 minutes Helm gives up ("Updated: 1/2 … context deadline exceeded") and rolls back. The two running pods stayed ready the whole time and were not restarted |
+
+Found by running it:
+
+- A deploy that cannot work costs nothing but time. `maxUnavailable: 0`
+  keeps the old pods until a new one is ready, and a pod whose image cannot
+  be pulled never is. The price is 3 minutes of waiting for an answer that
+  ECR could give in a second; a check of the tag before the deploy is not
+  done.
+- An object of the release must be changed by Helm alone. The service
+  account had been created with `kubectl apply` for the test of the role
+  before the first install. Helm took it over, and the first upgrade failed
+  after 13 s: "conflict with kubectl-client-side-apply …
+  .metadata.labels.app.kubernetes.io/version". Kubernetes records who set
+  each field of an object (`kubectl get … --show-managed-fields`), and Helm 4
+  applies on the server, where a second owner of a field it wants to change
+  is an error, not something to overwrite. Removing the record of the other
+  owner from the object fixed it; Helm rolled back by itself both times.
+- `make forward` is a tunnel to one pod, not to the Service: it does not
+  spread the calls. Load is sent from inside the cluster (`make loadtest`).
+
+### Metrics, load and scaling on AWS
+
+```bash
+make metrics-server ON=aws    # the source of "CPU per pod now" for the autoscaler
+make monitoring ON=aws        # Prometheus and Grafana, namespace "monitoring"
+make deploy ON=aws IMAGE_TAG=3bdad49 MODEL_VERSION=3   # adds ServiceMonitor, alerts and autoscaler to the release
+make loadtest ON=aws RATE=20
+```
+
+The targets and the files are the ones of the local cluster (see
+[Autoscaling](#autoscaling) and the load tests above). What a new cluster
+does not have is the same in both: EKS installs neither metrics-server nor
+anything that scrapes metrics, and `make deploy` adds the autoscaler and the
+ServiceMonitor to the release only when the cluster can serve them.
+
+| | Local cluster (kind) | AWS (EKS) |
+|---|---|---|
+| metrics-server | told not to check the kubelets' certificates (`k8s/metrics-server-values.yaml`) | the chart as it is: the kubelets' certificates are signed by the cluster and are checked |
+| Prometheus and Grafana | `k8s/monitoring-values.yaml` | the same file |
+| The load generator | a Job in the cluster, 1 CPU | the same Job; it takes a CPU from the nodes that serve |
+| More pods than the nodes hold | cannot happen with 5 pods on a laptop with room | the autoscaler adds pods, nothing adds nodes: no Cluster Autoscaler or Karpenter is installed |
+
+Tried, with all of it installed:
+
+| Tried | Result |
+|---|---|
+| `make metrics-server ON=aws` | The metrics API is available; `kubectl top` shows nodes and pods. No `--kubelet-insecure-tls` among its arguments |
+| `make monitoring ON=aws` | Four pods running; Prometheus scrapes six targets, all up, among them the two pods of the service |
+| The deploy repeated with the same image and model version | Revision 8 adds the autoscaler, the ServiceMonitor and the alerts. The pod template did not change, so there was no rollout. One pod was stopped all the same and replaced 10 s later: the switch to the autoscaler, as in the local cluster (see [Autoscaling](#autoscaling)) |
+| `make loadtest ON=aws RATE=20`, 1 minute | 1201 requests, none failed, p95 33 ms, half of them on each pod |
+| CPU for that traffic, from Prometheus | 0.57 CPU for 19.3 requests per second: about 30 ms of CPU per request. On the laptop it was about 15 ms |
+
+The ramp, `make loadtest-ramp ON=aws PEAK=100 RAMP=3m HOLD=3m`: from 20 to
+100 requests per second in 3 minutes, 100 for 3 minutes, and down. Two pods
+are full at about 68.
+
+| Seconds into the run | Requests per second | Pods ready | CPU per pod | p95 in the service | Refused per second |
+|---|---|---|---|---|---|
+| 30 | 20 | 2 | 0.23 | 48 ms | 0 |
+| 120 | 56 | 2 | 0.74 | 170 ms | 0 |
+| 122 | | the autoscaler asks for 3 | | | |
+| 180 | 77 | 3 | 0.74 | 165 ms | 0 |
+| 197 | | the autoscaler asks for 4 | | | |
+| 210 | 95 | 3 | 0.90 | 329 ms | 1.4 |
+| 270 | 102 | 4 | 0.71 | 217 ms | 0 |
+| 333 | | the autoscaler asks for 5 | | | |
+| 390 | 97 | 5 | 0.52 | 209 ms | 0.1 |
+
+| | Result |
+|---|---|
+| The run as k6 saw it | 31,799 requests, 135 refused (0.42 %, all with 503: the queue of a pod was full), p95 176 ms. Both objectives kept |
+| From the decision to a ready pod | About 10 s each time: the image is on both nodes |
+| Where the five pods are | Two on one node, next to the load generator, three on the other. The nodes are at 3300m and 3550m of 3920m: a sixth pod would not fit on either |
+
+Found by running it:
+
+- The autoscaler kept the objectives, with little to spare. The refused
+  requests and the one bad half minute (p95 329 ms) are the time between
+  "the pods are full" and "the next pod is ready"; the ramp is as steep as
+  the autoscaler can follow from two pods.
+- The same share of the CPU is not the same wait. At about 70 % a pod
+  answered with a p95 near 220 ms here; on the laptop the p95 stayed under
+  50 ms up to 65 %. A request that takes twice as long makes the ones behind
+  it wait twice as long. The target of 65 % was chosen on the laptop; on
+  these nodes it leaves 30 ms to the objective of 250 ms, and a lower target
+  or a faster machine would be the next thing to try.
+- With four pods at 0.69 to 0.71 CPU the autoscaler did not move for a
+  minute: it leaves alone what is within a tenth of its target (65 % times
+  1.1 is 71.5 %).
+- The room on the nodes is used up by exactly this test: five pods and the
+  load generator. A rollout in that moment, which starts one more pod first,
+  would wait for room that nothing creates.
+- The numbers of the laptop do not carry over, the method does. A core of
+  the node (Graviton 3) does this work at half the speed of a core of the
+  laptop. A pod is full at about 34 requests per second instead of 70, and
+  reaches the autoscaler's target of 65 % at about 22 instead of 45. The
+  target itself, a share of the CPU, needs no change; every number that was
+  derived from requests per second has to be measured again where the
+  service runs.
+- The order of installation matters once. The service was installed before
+  metrics-server, so the autoscaler was switched on by a later deploy, and
+  that switch stops a pod. In a cluster that is built platform first, the
+  first install of the service already has the autoscaler.
+
+Not done:
+
+- metrics-server as an EKS add-on declared in Terraform, which is how a
+  cluster that lives longer than two days gets it.
+- A volume for Prometheus: its data is lost with its pod.
+- Nodes of their own for the load generator and for monitoring.
+
+### Rollouts on AWS
+
+A model version reaches the pods in two steps: `make publish` copies its
+files to S3, `make deploy MODEL_VERSION=...` writes its number into the
+release. The image goes the same way (`make image-push`, then
+`make deploy IMAGE_TAG=...`). Two steps make a new mistake possible: the
+second without the first.
+
+Version 4 deployed without being published, with two pods of version 3
+running:
+
+| | Result |
+|---|---|
+| The new pod | Started 5 times in 3 minutes and ended each time with exit code 3: `CrashLoopBackOff`. The image was there, so each start took a second, and the wait between two starts doubled |
+| The two pods of version 3 | Ready the whole time, no restart |
+| Helm | "Updated: 1/2 ... context deadline exceeded" after 3 minutes; revision 9 `failed`, revision 10 "Rollback to 8" |
+| Alerts | `EmbeddingServiceRestarting` fired within a minute |
+| The reason, afterwards | Not in the cluster any more. The rollback deleted the pod, and its log went with it |
+
+Version 4 published and deployed while 30 requests per second arrive
+(`make loadtest ON=aws RATE=30 DURATION=4m`):
+
+| | Result |
+|---|---|
+| `make publish VERSION=4` | 10 files, 32.6 MB, next to version 3 in the bucket |
+| The check before the deploy | "version 4 is published: 10 files", then the deploy goes on |
+| The rollout | 20 s from the first new pod to the last old pod being told to stop: each new pod ready after 11 s and 9 s (the image is on the nodes, the model comes from S3 in 2 s) |
+| The traffic, as k6 saw it | 7201 requests, none failed, p95 33 ms, the slowest 57 ms |
+| Who answered | Version 3 until 10:25:45, both for less than half a minute, version 4 alone from 10:26:15 (requests per model version, from Prometheus) |
+| Helm | Revision 11, "Upgrade complete" |
+
+Back to version 3 with `make rollback ON=aws`:
+
+| | Result |
+|---|---|
+| Helm | Revision 12, "Rollback to 10": a new revision with the content of the last good one. The history keeps the way there and back |
+| The pods | Two pods of version 3 after 23 s, replaced one after the other like in a rollout. The ReplicaSet of version 3 was used again, not a new one |
+| The model | Read from S3 again in 1.1 s: the folder of version 3 was never touched |
+| S3 | Versions 3 and 4, as before |
+| The registry | Was not running, and was not needed. The target says so: "The registry does not answer ..., so champion is not known" |
+
+Found by running it:
+
+- A rollback needs nothing but the cluster and the bucket. Helm keeps the
+  old revisions in the cluster and the old version stays in S3, so the way
+  back does not depend on the registry, on this repository or on a build.
+  That is what publishing a version once and never changing it is for.
+- A rollback changes where the pods point, not what exists. Version 4 is
+  still published, and a `make deploy` that asks the registry for
+  "champion" would release whatever it points to. After a rollback the
+  alias is set back too (`make promote VERSION=3`), or the next deploy
+  undoes the rollback.
+- A model is rolled out like code, and as safely: a new pod is counted only
+  when it has loaded its model and answered a warm-up request, an old pod
+  is told to stop only then, and it keeps answering for 10 s more while the
+  Service stops sending to it. Nothing of this is new on AWS; it is the
+  chart of the local cluster.
+- For half a minute two model versions answer. Two requests for the same
+  product can get different answers in that time. For a classifier that is
+  acceptable; where it is not, the versions are run side by side under
+  separate names and the traffic is switched at once.
+- The state of the pod says where to look. `ImagePullBackOff` (a tag that is
+  not in ECR): the container never started, the answer is in the events of
+  the pod. `CrashLoopBackOff` (a model that is not in S3): the container
+  started and ended, the answer is in its log
+  (`kubectl logs --previous`).
+- The log has to be read while the pod is there. The rollback that protects
+  the service removes the only place that says what went wrong. Logs are
+  not collected in this cluster; in production they are sent out of the pod
+  (CloudWatch, Loki) and outlive it.
+- Both mistakes are now caught before the deploy. `make deploy ON=aws` asks
+  ECR for the tag and S3 for `release.json` of the version first and stops
+  with what to run instead: after 16 s for the model and 13 s for the image
+  (most of it reading the outputs of Terraform), against 3 minutes of
+  waiting. The protection in the cluster stays; the
+  check only gives the answer earlier and in plain words.
+
+### Taking it down
+
+The cluster costs 0.445 USD per hour whether it answers requests or not, so
+it lives for the experiments and goes the same day. Three steps, in this
+order:
+
+```bash
+make undeploy ON=aws    # the releases, while the cluster can still clean up after itself
+make tf-destroy         # the 22 resources of the main configuration; asks before it does
+make aws-leftovers      # asks AWS, not Terraform, what is left
+```
+
+| | What happens to it |
+|---|---|
+| Cluster, nodes, network, the three roles, the OIDC provider | Deleted |
+| Model bucket and image repository | Deleted with their content (`force_destroy`, `force_delete`). Both are filled again from this repository: `make publish`, `make image-push` |
+| Bucket of the Terraform state | Stays. It belongs to `infra/terraform/bootstrap`, holds one small file and is what makes the next `make tf-apply` possible |
+| Registry, images and the local cluster on the laptop | Untouched |
+
+Decisions:
+
+| Decision | Why |
+|---|---|
+| The releases are removed before the cluster | Terraform deletes what Terraform created. A Service of type LoadBalancer or a volume claim makes the *cluster* create a load balancer or a disk in AWS. Deleting the cluster does not delete those: they keep costing money, and a load balancer in the VPC keeps Terraform from deleting the VPC. Removed while the cluster lives, they are taken back by the controller that created them |
+| A check that asks AWS | "Destroy complete" says the state file is empty, not that the account is. `infra/aws-leftovers.sh` looks by name, by the tags `Project` and `eks:cluster-name`, and at what still sits in the VPC |
+| Everything in one go, storage included | A stage that is over should cost nothing and leave nothing to remember. What is lost can be produced again by two commands |
+
+Checked before the destroy:
+
+| | Result |
+|---|---|
+| Services of type LoadBalancer, volumes, load balancers in the VPC | None. This chart reaches the service through a tunnel and stores nothing, so here the first step is a habit, not a rescue |
+| `terraform plan -destroy` | 22 to destroy, nothing else |
+| `make aws-leftovers` with everything up | 17 resources found by name, tag and network: the cluster, the repository, three roles, the OIDC provider, the model bucket, two nodes, the VPC with six network interfaces and the security group EKS created |
+| The nodes and the `Project` tag | The nodes do not carry it: EKS starts them, not Terraform. A check by that tag alone would call the account clean with two instances running. They are found by `eks:cluster-name` |
+
+Taken down on 2026-12-10:
+
+| | Result |
+|---|---|
+| `make tf-destroy` | "Destroy complete! Resources: 22 destroyed", about 11 minutes: the node group 8 min 13 s, the control plane 2 min 19 s, the network a second |
+| The internet gateway | 6 min 34 s for a resource that is created in a second: it cannot be taken off the VPC while a node with a public address is in it, so it waited for the nodes |
+| `make aws-leftovers` | "Nothing else is left", with the state bucket named as kept on purpose |
+| Looked for beyond the script, in the whole region | No volume, snapshot, network interface, load balancer, NAT gateway, Elastic IP, log group, repository, cluster or VPC of the project |
+| Terraform state | Empty |
+| How long the cluster lived | 2 h 18 min (CloudTrail: created 11:36, deleted 13:55 local time); the nodes about 2 h |
+| What it cost | About 0.95 USD by the prices of the "Cost" section (0.23 for the control plane, the rest for the two nodes and their disks and addresses). Cost Explorer shows the billed figure within a day |
+
+Found by running it:
+
+- The order of a destroy is the order of the dependencies, backwards, and
+  the slow part is waiting. Terraform started the node group and the
+  internet gateway together; the gateway could only go when the nodes had.
+  Nothing had to be told to it: `depends_on` and the references between the
+  resources are enough.
+- A check can be wrong in both directions. Asked by tag alone, the tagging
+  API still listed the two nodes an hour after they were gone, and a check
+  by the `Project` tag alone would never have seen them while they ran.
+  The script asks each service for what exists now.
+- "Nothing is left" is not "nothing is billed". The script looks in one
+  region for what it knows by name, tag or network. It does not see another
+  region, what was already used today, or the few bytes of the state
+  bucket. The bill is the last check, and it arrives a day late.
+- What stays on the laptop: the context `eks-embedding` in `~/.kube/config`
+  now points to a cluster that does not exist
+  (`kubectl config delete-context eks-embedding`), and the images tagged
+  for the deleted repository.
+
+## Databricks
+
+Until here every part was built by hand: the data is a file, the pipeline runs
+with `make` on a laptop, MLflow is a server on the laptop. A team shares these
+through a platform. This part runs the same pipeline on Databricks, to see what
+the platform takes over and what it costs in control.
+
+| Built by hand | On Databricks |
+| --- | --- |
+| `data/products.parquet` and its manifest | A Delta table in Unity Catalog; its history holds the versions |
+| `make embed` on the laptop | A job task on serverless compute |
+| The MLflow server on the laptop | Managed MLflow; the registry is in Unity Catalog |
+| `make publish` copies a version to S3 | Not needed: registered models already sit in cloud storage |
+| The order of Makefile targets | A job with dependent tasks |
+| Terraform and Helm | A bundle (`databricks.yml`) |
+| The FastAPI service on EKS | A Model Serving endpoint, or the same service reading from Unity Catalog |
+
+It runs on Databricks Free Edition, which costs nothing and is for
+non-commercial use. What the documentation says about it (read on 2026-12-10):
+
+| | |
+| --- | --- |
+| Compute | Serverless only; no cluster settings |
+| Jobs | At most 5 concurrent job tasks |
+| Quota | No bill; when the daily quota is used up, compute stops until the next day. Data stays |
+| Internet from compute | Limited to "trusted domains"; the list is not published |
+| Account | One workspace, one metastore; no account console, no private networking |
+
+Free Edition does not show classic compute: clusters in the customer's own AWS
+account, instance profiles, cluster policies, a workspace created with
+Terraform.
+
+### Setup
+
+The Databricks CLI, installed with Homebrew (Homebrew 6 and later ask to trust
+a tap first):
+
+```bash
+brew tap databricks/tap
+brew trust databricks/tap
+brew install databricks
+```
+
+Sign in once. The command asks for the workspace URL, opens the browser and
+stores a profile named `embedding-service` in `~/.databrickscfg`. The file
+holds the URL and the sign-in method, not a token.
+
+```bash
+databricks auth login --profile embedding-service
+```
+
 ## Project layout
 
 ```
@@ -2037,7 +2465,8 @@ Dockerfile                     Container image of the inference service
 .dockerignore                  What may be sent to the Docker build
 k8s/
   kind-cluster.yaml            The local Kubernetes cluster (kind), as a file
-  mlflow-external.yaml         Namespace (with its pod security rule), and a cluster name for the MLflow server on the laptop
+  namespace.yaml               Namespace of the service, with its pod security rule (both clusters)
+  mlflow-external.yaml         A cluster name for the MLflow server on the laptop (local cluster)
   monitoring-values.yaml       Which parts of kube-prometheus-stack run in the local cluster (Prometheus, Grafana)
   metrics-server-values.yaml   Settings of metrics-server in the local cluster (CPU and memory of pods, for the autoscaler)
   loadtest-namespace.yaml      Namespace of the load generator
@@ -2056,7 +2485,9 @@ infra/terraform/               The AWS resources, described with Terraform
   s3.tf                        The bucket of the released models
   vpc.tf                       The network of the cluster: VPC, two public subnets, internet gateway
   eks.tf                       The EKS cluster, its nodes and the IAM roles of both
+  irsa.tf                      The role the pods of the service read the model bucket with, and who may take it
   outputs.tf                   What Terraform created, for the Makefile to read
+infra/aws-leftovers.sh         Lists what the project still has in AWS (used by "make aws-leftovers")
 charts/embedding-service/      Helm chart of the inference service
   Chart.yaml                   Name and version of the chart
   values.yaml                  The settings and their defaults
@@ -2064,6 +2495,7 @@ charts/embedding-service/      Helm chart of the inference service
     embedding-service.json     The Grafana dashboard of the service
   templates/
     _helpers.tpl               Labels shared by the templates
+    serviceaccount.yaml        ServiceAccount: the identity of the pods; on AWS it names their IAM role
     deployment.yaml            Deployment: pods, probes, resources, security context
     service.yaml               Service: one address for the pods
     hpa.yaml                   HorizontalPodAutoscaler: the number of pods follows their CPU use (optional)
@@ -2085,6 +2517,7 @@ src/embedding_service/
     promote.py                 Step 4
     released_version.py        Prints the version "champion" points to (used by "make deploy")
     publish.py                 Copies a model version from the registry to S3 (used by "make publish")
+    published.py               Checks that a model version is in S3 (used by "make deploy ON=aws")
   service/
     __init__.py                Limits library thread pools before they are loaded
     app.py                     FastAPI application: startup, endpoints

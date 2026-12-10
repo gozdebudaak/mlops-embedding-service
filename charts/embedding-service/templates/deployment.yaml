@@ -43,6 +43,9 @@ spec:
         # ("kubectl get pods -L model-version").
         model-version: {{ required "model.version is required: the version number of the registered classifier" .Values.model.version | quote }}
     spec:
+      # The identity of the pods (serviceaccount.yaml). On AWS it is what the
+      # right to read the model bucket is tied to.
+      serviceAccountName: {{ .Release.Name }}
       # The service never calls the Kubernetes API, so it gets no token for
       # it. By default every pod has one mounted.
       automountServiceAccountToken: false
@@ -78,8 +81,8 @@ spec:
             # The files of the image cannot be changed or added to at run
             # time, not even where file permissions would allow it.
             readOnlyRootFilesystem: true
-          # The one place the service writes to: MLflow downloads the
-          # classifier and the catalog into a temporary folder at startup.
+          # The one place the service writes to: the classifier and the
+          # catalog are downloaded into a temporary folder at startup.
           volumeMounts:
             - name: tmp
               mountPath: /tmp
@@ -87,8 +90,15 @@ spec:
             - name: http
               containerPort: 8000
           env:
+            # Where the classifier and the catalog come from: the bucket of
+            # the released models when one is given, else the registry.
+            {{- if .Values.model.store }}
+            - name: MODEL_STORE
+              value: {{ .Values.model.store | quote }}
+            {{- else }}
             - name: MLFLOW_TRACKING_URI
               value: {{ .Values.mlflow.trackingUri | quote }}
+            {{- end }}
             # A new model version changes this line, so it changes the pod
             # template: releasing a model is a rollout like any other, with
             # a revision number and a way back.

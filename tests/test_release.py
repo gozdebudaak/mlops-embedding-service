@@ -178,3 +178,36 @@ def test_a_manifest_cannot_name_a_file_outside_the_release(
 
     with pytest.raises(RuntimeError, match="not a path inside the release"):
         fetch_release(fake_s3, published, tmp_path / "copy")
+
+
+def test_the_check_before_a_deploy_passes_for_a_published_version(
+    fake_s3: FakeS3,
+    published: release.ReleaseLocation,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from embedding_service.pipeline import published as check
+
+    monkeypatch.setattr(check, "s3_client", lambda: fake_s3)
+    monkeypatch.setattr(check, "release_location", lambda store, name, version: published)
+    monkeypatch.setattr(
+        "sys.argv", ["published", "--store", "s3://models/releases", "--version", "3"]
+    )
+
+    check.main()
+
+    assert "is published" in capsys.readouterr().out
+
+
+def test_the_check_before_a_deploy_stops_for_a_version_that_is_not_there(
+    fake_s3: FakeS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from embedding_service.pipeline import published as check
+
+    monkeypatch.setattr(check, "s3_client", lambda: fake_s3)
+    monkeypatch.setattr(
+        "sys.argv", ["published", "--store", "s3://models/releases", "--version", "9"]
+    )
+
+    with pytest.raises(SystemExit, match="make publish VERSION=9"):
+        check.main()
