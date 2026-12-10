@@ -47,10 +47,18 @@ class Serving:
         return Endpoint(self.content)
 
 
-def serving(version: str, ready: str = "READY", update: str = "NOT_UPDATING", pending=None):
+def serving(
+    version: str,
+    ready: str = "READY",
+    update: str = "NOT_UPDATING",
+    pending=None,
+    up: str = "DEPLOYMENT_READY",
+):
     content = {
         "state": {"ready": ready, "config_update": update},
-        "config": {"served_entities": [{"entity_version": version}]} if version else None,
+        "config": {"served_entities": [{"entity_version": version, "state": {"deployment": up}}]}
+        if version
+        else None,
     }
     if pending:
         content["pending_config"] = {"served_entities": [{"entity_version": pending}]}
@@ -87,7 +95,7 @@ def test_before_the_first_deploy_there_is_no_endpoint():
 def test_a_ready_endpoint_with_the_released_version_is_in_step():
     text = describe(status(serving("1"), Registry(), ASKED))
 
-    assert "The endpoint serves version 1: READY" in text
+    assert "The endpoint serves version 1: READY\n  Its container: DEPLOYMENT_READY" in text
     assert "In step: the file, the endpoint and the alias name the same version." in text
 
 
@@ -96,7 +104,7 @@ def test_an_endpoint_that_is_still_starting_is_not_called_in_step():
 
     text = describe(status(starting, Registry(), ASKED))
 
-    assert "serves version nothing yet: NOT_READY" in text
+    assert "serves version nothing yet: NOT_READY\n  Its container: none" in text
     assert "It is switching to version 1: IN_PROGRESS" in text
     assert "Not in step yet" in text
 

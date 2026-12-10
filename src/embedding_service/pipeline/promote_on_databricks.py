@@ -26,15 +26,23 @@ from embedding_service.tracking import CANDIDATE_ALIAS, CHAMPION_ALIAS
 PROFILE_ENV = "DATABRICKS_CONFIG_PROFILE"
 
 
+def profile_suffix() -> str:
+    profile = os.environ.get(PROFILE_ENV, "")
+    return f"://{profile}" if profile else ""
+
+
+def registry_uri() -> str:
+    """The model registry of the workspace in Unity Catalog, for the CLI profile."""
+    return f"databricks-uc{profile_suffix()}"
+
+
 def workspace_client() -> MlflowClient:
     """An MLflow client for the workspace of the CLI profile.
 
     "databricks" is the tracking server of the workspace, "databricks-uc" its
     model registry in Unity Catalog. The sign-in is the one of the CLI.
     """
-    profile = os.environ.get(PROFILE_ENV, "")
-    suffix = f"://{profile}" if profile else ""
-    return MlflowClient(tracking_uri=f"databricks{suffix}", registry_uri=f"databricks-uc{suffix}")
+    return MlflowClient(tracking_uri=f"databricks{profile_suffix()}", registry_uri=registry_uri())
 
 
 def describe(client: MlflowClient, name: str) -> str:

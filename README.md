@@ -3325,11 +3325,107 @@ number of active endpoints" and no GPU endpoints. Not stated there: how many
 endpoints Free Edition allows, and whether `bundle deploy` waits until the
 endpoint is ready.
 
-Checked before deploying, 2026-12-10: `bundle validate` of the production
+Deployed, 2026-12-10:
+
+| | |
+| --- | --- |
+| `make dbx-deploy BUNDLE_TARGET=prod` | 1 file uploaded, 1 resource created (the endpoint), 1 changed (the job: its commit, and `--git-dirty false` again) |
+| Free Edition | Allowed the endpoint |
+| Created | 19:13:42 UTC |
+| Ready | By 19:17:01 UTC at the latest, when it was first looked at: under three and a half minutes, where the documentation says about ten. A model of 183 KB with seven libraries is a small build |
+| State | `READY`, `NOT_UPDATING`; the served entity `DEPLOYMENT_READY`, Small, scale to zero on |
+| `make dbx-serving` | The file, the endpoint and the alias name version 1: in step |
+
+Not determined: whether `bundle deploy` waited for the endpoint or returned
+before it was ready; the endpoint was ready by the time anyone looked.
+
+Checked before deploying: `bundle validate` of the production
 target passes; `bundle plan` says `create model_serving_endpoints.classifier`,
 1 to add, and the development target is unchanged; `make dbx-serving` says
 the file asks for version 1, `champion` is version 1, and the endpoint does
 not exist.
+
+#### Asking the endpoint: the same answers, and what a request costs
+
+The endpoint takes vectors, so whoever calls it has to make them. Two
+questions follow, and each gets a measurement.
+
+**Does it matter where the vector was made?** The classifier was trained on
+vectors made on Databricks; a caller makes its vectors somewhere else, with
+its own libraries. Measured for all 20,000 products with the champion model:
+the vectors of the laptop (numpy 2.5.5, torch built with Accelerate) against
+the vectors in the table (numpy 2.3.4, torch built with OpenBLAS).
+
+| | |
+| --- | --- |
+| Vectors identical bit for bit | 0 of 20,000 |
+| Lowest cosine | 1.000000 |
+| Answers of the classifier that differ | 0 of 20,000 |
+| Largest change of one probability | 3.3e-06 |
+| Smallest gap between the first and the second category of any product | 1.2e-04 |
+
+- **No answer changes, and it is not luck**: the closest call among 20,000
+  products has a gap of 1.2e-04 between its two best categories, 37 times
+  the largest change the other machine makes.
+- **What the caller must share is the input, not the machine**: the same
+  model commit, the same text template, normalization. Those are the fields
+  of the input key. Libraries may differ as long as somebody measures that
+  they give the same vectors, which is what the check of the job does for
+  the batch side. A caller needs the same check on its side: for our own
+  service that is `make parity`.
+- **The endpoint cannot check any of this.** It sees 384 numbers. A caller
+  with another text template gets an answer without an error, and one
+  product in 27 lands in another category (measured above). This is the
+  real cost of serving only the last step.
+
+**Is the endpoint the same model, and how long does a request take?**
+`make dbx-predict` plays the caller: 200 products (the same on every run)
+with the vectors the laptop made, sent to the endpoint, and every answer
+compared with the answer of the same model version loaded on the laptop.
+
+| Timed | Why |
+| --- | --- |
+| The first request, one product | After 30 minutes without a request the endpoint has no container: this request waits for one |
+| 20 requests of one product, one after another | What a caller sees per product: median and slowest |
+| One request with all 200 products | What batching buys: one trip instead of 200 |
+| The same model on the laptop, one product at a time | The model alone, no network: 0.06 ms. Everything above that is the way to the model |
+
+```bash
+make dbx-predict   # asks the endpoint; wakes it, and it then runs until 30 minutes pass without a request
+make dbx-serving   # asked for, served, released; and the state of the container
+```
+
+First run, 2026-12-10 19:25 UTC, eleven minutes after the endpoint was
+created and before it had ever been idle for 30 minutes:
+
+| | |
+| --- | --- |
+| State before the first request | `READY`, container `DEPLOYMENT_READY` |
+| Answers equal to the same version on the laptop | 200 of 200 |
+| First request, 1 product | 170 ms |
+| 20 requests of 1 product | Median 95 ms, slowest 159 ms |
+| 1 request of 200 products | 1.244 s: 6.2 ms per product |
+| The same model on the laptop | 0.06 ms per product |
+
+- **The endpoint is the model that was registered**: 200 answers, 200 the
+  same. The container Databricks built from the model's `requirements.txt`
+  computes what the laptop computes.
+- **Of 95 ms, 0.06 ms is the model.** The rest is the way to it: the trip
+  from the laptop to the workspace, TLS, the sign-in, routing, JSON. No
+  bigger machine makes that shorter.
+- **Batching is worth a factor of 15 per product** (6.2 ms against 95 ms),
+  but a batch is not free: 200 products take 1.2 s, not 95 ms. The body of
+  that request is 1.61 MB of JSON (8.2 KB for one product: 384 numbers with
+  17 digits each). Where the 1.2 s go (upload from the laptop, parsing, the
+  check against the signature) was not measured; fewer digits would halve
+  the body (0.76 MB with six decimals).
+- **Not a cold start yet**: the first request took 170 ms because the
+  container was running.
+
+The times are measured from the laptop over the internet, so they include
+the trip to the region of the workspace. The numbers of our own service in
+stages 3 and 4 were measured next to the service; the two are not the same
+measurement and are not put in one column.
 
 ## Project layout
 
@@ -3406,6 +3502,7 @@ src/embedding_service/
     products_table.py          Step 1 on Databricks: the product table as a Delta table (used by "make dbx-products")
     probe_compute.py           Runs jobs/probe.py on serverless compute and prints what it found (used by "make dbx-probe")
     embed_on_databricks.py     Step 2 on Databricks: sends the embedding job to serverless compute (used by "make dbx-embed"; VERIFY=1 asks for a check of the stored vectors)
+    ask_endpoint.py            Asks the serving endpoint, compares the answers with the same model version on the laptop, times the requests (used by "make dbx-predict")
     serving_status.py          Which model version the serving endpoint serves, next to databricks.yml and the alias (used by "make dbx-serving")
     compare_embeddings.py      Compares the vectors made on Databricks with the ones made on the laptop (used by "make dbx-parity")
     train_on_databricks.py     Step 3 on Databricks: sends the training step to serverless compute (used by "make dbx-train")

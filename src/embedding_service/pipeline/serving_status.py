@@ -45,6 +45,12 @@ def versions(config: dict[str, Any] | None) -> list[str]:
     return [str(entity["entity_version"]) for entity in (config or {}).get("served_entities", [])]
 
 
+def deployments(config: dict[str, Any] | None) -> list[str]:
+    """What each served version says about its own container."""
+    entities = (config or {}).get("served_entities", [])
+    return [entity.get("state", {}).get("deployment", "unknown") for entity in entities]
+
+
 def status(serving: Any, registry: Any, asked: dict[str, str]) -> dict[str, Any]:
     """What is asked for, what is served, what is released."""
     found: dict[str, Any] = {"asked": asked, "exists": False}
@@ -59,6 +65,7 @@ def status(serving: Any, registry: Any, asked: dict[str, str]) -> dict[str, Any]
         "ready": state.get("ready"),
         "config_update": state.get("config_update"),
         "served": versions(endpoint.get("config")),
+        "deployment": deployments(endpoint.get("config")),
         "pending": versions(endpoint.get("pending_config")),
     }
 
@@ -76,7 +83,9 @@ def describe(found: dict[str, Any]) -> str:
         )
     else:
         served = ", ".join(found["served"]) or "nothing yet"
+        containers = ", ".join(found["deployment"]) or "none"
         lines.append(f"  The endpoint serves version {served}: {found['ready']}")
+        lines.append(f"  Its container: {containers}")
         if found["pending"]:
             pending = ", ".join(found["pending"])
             lines.append(f"  It is switching to version {pending}: {found['config_update']}")

@@ -1,7 +1,7 @@
 .PHONY: help data embed train pipeline promote mlflow-ui serve parity image run-image \
 	cluster cluster-registry cluster-load deploy rollback model-version forward monitoring metrics-server prometheus grafana loadtest loadtest-ramp undeploy cluster-delete \
 	aws-credentials tf-init tf-plan tf-apply tf-destroy aws-leftovers eks-kubeconfig image-push publish serve-released \
-	dbx-credentials dbx-products dbx-probe dbx-embed dbx-parity dbx-train dbx-promote dbx-model dbx-validate dbx-plan dbx-deploy dbx-run dbx-results dbx-serving dbx-sql benchmark dbx-benchmark lint format test check
+	dbx-credentials dbx-products dbx-probe dbx-embed dbx-parity dbx-train dbx-promote dbx-model dbx-validate dbx-plan dbx-deploy dbx-run dbx-results dbx-serving dbx-predict dbx-sql benchmark dbx-benchmark lint format test check
 
 help: ## Show the available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
@@ -476,6 +476,9 @@ dbx-deploy: dbx-credentials ## Copy the code to the workspace and create or upda
 
 dbx-serving: dbx-credentials ## Show which model version the serving endpoint serves and whether it is up (changes nothing)
 	@$(DBX) embedding_service.pipeline.serving_status
+
+dbx-predict: dbx-credentials ## Ask the serving endpoint for categories, compare with the same model on the laptop, time the requests (wakes the endpoint)
+	@$(DBX) embedding_service.pipeline.ask_endpoint
 
 dbx-results: dbx-credentials ## Print what each task of the pipeline job did in its last run, whoever or whatever started it
 	@$(DBX) embedding_service.pipeline.pipeline_results --target $(BUNDLE_TARGET)
