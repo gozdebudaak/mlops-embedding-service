@@ -127,3 +127,22 @@ targets:
     variables:
       schema: embedding_service
       experiment: /Users/${workspace.current_user.userName}/embedding-service/product-embeddings
+    # Only production serves: one REST endpoint in front of one version of the
+    # registered model. Model Serving builds the container from the libraries
+    # the model version recorded, runs it, and stops it after 30 minutes
+    # without a request (the first request after that waits for a start).
+    resources:
+      model_serving_endpoints:
+        classifier:
+          name: embedding-service-classifier
+          description: Category of a product from its embedding (384 numbers in, one category out)
+          config:
+            served_entities:
+              - name: classifier
+                entity_name: workspace.${var.schema}.product_category_classifier
+                # A version number, not the alias "champion": what is served
+                # changes with a change of this line and a deploy, as an
+                # image tag changes in a Helm values file.
+                entity_version: "1"
+                workload_size: Small
+                scale_to_zero_enabled: true

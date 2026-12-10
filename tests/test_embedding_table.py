@@ -266,7 +266,7 @@ def test_a_check_can_be_asked_for_and_leaves_the_table_alone(tmp_path):
     asked = embed_products(spark, PARAMS, FakeEmbedder, tmp_path, verify=True)
 
     assert asked["verified"]["parity"]
-    assert asked["verified"]["reason"] == "the libraries are the ones checked before"
+    assert asked["verified"]["reason"].startswith("asked for")
     assert asked["version"] == 0
     assert VERIFIED_PROPERTY not in spark.tables[TARGET]["properties"]
 

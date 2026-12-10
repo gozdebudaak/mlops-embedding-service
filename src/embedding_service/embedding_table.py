@@ -212,7 +212,7 @@ def embed_products(
                     min(VERIFY_PRODUCTS, rows),
                 )
                 check |= {
-                    "reason": "the libraries are the ones checked before"
+                    "reason": "asked for; the libraries are the ones known to make these vectors"
                     if known
                     else "other libraries than the ones the vectors were made with",
                     "made_with": made_with(kept),

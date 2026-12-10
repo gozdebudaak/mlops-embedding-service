@@ -3217,11 +3217,119 @@ checks itself:
 make dbx-embed VERIFY=1   # one run: compares 200 products also when the libraries are the same
 ```
 
-The vectors in production were made with torch 2.15.0+cpu, transformers
-5.26.0, sentence-transformers 6.3.0 and numpy 2.3.4; the laptop has numpy
-2.5.5, which is the kind of difference the check exists for. The check that
-starts by itself is covered by tests with a fake of Spark; in the workspace
-it runs for the first time with the first real upgrade.
+Run on serverless against the production table, 2026-12-10:
+
+| | |
+| --- | --- |
+| Run | Success, execution 64 s (the run that only skips takes about 48 s: the check cost about 16 s) |
+| Compared | The first 200 products |
+| Lowest cosine | 1.000000 |
+| Largest difference in one number | 1.34e-07 |
+| Identical bit for bit | 178 of 200 |
+| Libraries | The same as the ones on the table: numpy 2.3.4, sentence-transformers 6.3.0, torch 2.15.0+cpu, transformers 5.26.0 |
+| Table | Still version 0: a check that was asked for writes nothing |
+
+- **Same machine type, same libraries, and still 22 of 200 vectors differ in
+  their last bits.** The 200 products were embedded in other batches than
+  when they were part of 20,000. This is the floor of the measurement: what
+  "the same vectors" looks like when nothing changed.
+- **The check costs about a quarter of a minute**, against seven minutes for
+  embedding the table again.
+- **Deployed to both targets the same day**: 6 files uploaded and the job
+  changed in each (its `--git-commit` argument carries the new commit); no
+  run started. The first deploy to production went out from a tree with
+  three uncommitted files, and the job said so: `--git-dirty true`. That
+  flag is the reason to pass it: the next model would have been tagged as
+  made from code that no commit describes. Committed, then deployed again.
+- **What a failed check asks for, and what is missing.** Two ways out: take
+  the upgrade back, or accept the new vectors on purpose. The second is more
+  than embedding again. Measured on the laptop with vectors changed on
+  purpose (another separator in every text, mean cosine 0.968 to the old
+  ones): the classifier trained on the old vectors keeps its accuracy almost
+  (0.8695 with old vectors, 0.8614 with new ones), but gives another answer
+  for 3.7% of the same products; trained again on the new vectors it is back
+  at 0.8710. So new vectors mean: train again, release the new model, and
+  move every other place that embeds (the service that embeds a query) to
+  the same libraries at the same time. The job has no switch for that yet.
+  Dropping the table would embed again, but training would skip, because
+  its key is made from the unchanged input key. The right switch is a
+  number in the input key ("generation of the vectors") that a person
+  raises; not built until a real upgrade needs it.
+- **Not seen in the workspace:** the check that starts by itself. It is
+  covered by tests with a fake of Spark and runs for the first time with the
+  first real upgrade. The laptop has numpy 2.5.5 where the table says 2.3.4:
+  the kind of difference the check exists for.
+
+### Model Serving: the classifier behind a managed endpoint
+
+Stages 2 to 4 built a service by hand: a container image, a Helm chart, an
+autoscaler, a role to read the model from S3, metrics. Model Serving is the
+managed answer to the same question, "how does a request reach a model?":
+name a version of a registered model, get an HTTPS endpoint.
+
+| What our own service needed | Who does it with Model Serving |
+| --- | --- |
+| `Dockerfile`, image build, ECR | Built by Databricks from the libraries the model version recorded (`requirements.txt` inside the model) |
+| Loading the model at start (from S3, by version) | The version named in the endpoint's config, read from Unity Catalog |
+| Deployment, Service, Ingress | The endpoint: `https://<workspace>/serving-endpoints/<name>/invocations` |
+| HPA on requests per second | Workload size (Small: 4 requests at the same time) and scale to zero |
+| IRSA role, network policy | Permissions on the endpoint and on the model in Unity Catalog |
+| Prometheus metrics, Grafana | The endpoint's own metrics page; requests can be logged to a table |
+| Rollout and rollback | A change of the served version; two versions can share the traffic |
+
+**What exactly is served.** The champion version in Unity Catalog, read
+back from the registry:
+
+| | |
+| --- | --- |
+| Flavor | scikit-learn 1.9.1, a pickled model of 183 KB |
+| Input | A tensor of 32-bit floats, shape (any, 384): embeddings |
+| Output | One string per row: the category |
+| Libraries it asks for | mlflow 3.12.0, scikit-learn 1.9.1, pandas, cloudpickle and three more |
+| Example request | `serving_input_example.json`, written when the model was logged: `{"inputs": [[0.045, 0.106, ...]]}` |
+
+- **The endpoint takes a vector, not a text.** The registered model is the
+  classifier alone. Our own service takes a product name and description,
+  embeds them and classifies; a caller of this endpoint has to embed first,
+  with the same model commit and text template. That is the price of
+  registering only the last step, and it is the main point of the
+  comparison still to come.
+- **A signature is not optional here**: Unity Catalog refuses a model
+  without one, and the endpoint checks requests against it.
+
+**The endpoint is part of the bundle, in production only**
+(`targets.prod.resources.model_serving_endpoints` in `databricks.yml`):
+Small, scale to zero, one served version.
+
+- **A version number, not the alias.** Every example in the documentation
+  names a number, and aliases are not mentioned for endpoints. So three
+  places now name a version of the classifier: `databricks.yml` (what a
+  deploy asks for), the endpoint (what it serves, and what it is switching
+  to), and the alias `champion` (what the project calls released). `make
+  dbx-serving` reads all three and says where they disagree.
+- **Promotion becomes a change of a file.** Raising the number and deploying
+  is the release, reviewable as a pull request: the same idea as an image
+  tag in a Helm values file. The alias stays for readers that follow it
+  (the training job's reports, our own service).
+
+```bash
+make dbx-serving                     # asked for, served, released: three versions side by side (changes nothing)
+make dbx-deploy BUNDLE_TARGET=prod   # creates the endpoint, or changes what it serves
+```
+
+From the documentation: creating an endpoint takes about ten minutes; with
+scale to zero it stops after 30 minutes without a request and the next
+request usually waits 10 to 20 seconds, sometimes minutes, with no promise;
+a request may be 16 MiB and run 597 seconds. Free Edition has "limits on the
+number of active endpoints" and no GPU endpoints. Not stated there: how many
+endpoints Free Edition allows, and whether `bundle deploy` waits until the
+endpoint is ready.
+
+Checked before deploying, 2026-12-10: `bundle validate` of the production
+target passes; `bundle plan` says `create model_serving_endpoints.classifier`,
+1 to add, and the development target is unchanged; `make dbx-serving` says
+the file asks for version 1, `champion` is version 1, and the endpoint does
+not exist.
 
 ## Project layout
 
@@ -3298,6 +3406,7 @@ src/embedding_service/
     products_table.py          Step 1 on Databricks: the product table as a Delta table (used by "make dbx-products")
     probe_compute.py           Runs jobs/probe.py on serverless compute and prints what it found (used by "make dbx-probe")
     embed_on_databricks.py     Step 2 on Databricks: sends the embedding job to serverless compute (used by "make dbx-embed"; VERIFY=1 asks for a check of the stored vectors)
+    serving_status.py          Which model version the serving endpoint serves, next to databricks.yml and the alias (used by "make dbx-serving")
     compare_embeddings.py      Compares the vectors made on Databricks with the ones made on the laptop (used by "make dbx-parity")
     train_on_databricks.py     Step 3 on Databricks: sends the training step to serverless compute (used by "make dbx-train")
     promote_on_databricks.py   Moves "champion" in Unity Catalog, or shows the versions (used by "make dbx-promote", "make dbx-model")
