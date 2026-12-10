@@ -3419,13 +3419,73 @@ created and before it had ever been idle for 30 minutes:
   17 digits each). Where the 1.2 s go (upload from the laptop, parsing, the
   check against the signature) was not measured; fewer digits would halve
   the body (0.76 MB with six decimals).
-- **Not a cold start yet**: the first request took 170 ms because the
-  container was running.
+- **The numbers repeat.** A second run 74 seconds later: first request
+  109 ms, median 95 ms, slowest 187 ms, the batch 1.200 s, 200 of 200
+  answers the same. The median did not move by a millisecond; the first
+  request and the slowest one are single values and move by tens of
+  milliseconds.
+- **Not a cold start yet**: the first request took 170 ms and 109 ms because
+  the container was running. Each run also starts the 30 minutes again.
+
+**The endpoint measures itself.** `databricks serving-endpoints
+export-metrics` returns the text format of Prometheus: requests, 4xx and 5xx
+per minute, CPU and memory, the number of requests it is provisioned for (4
+while the container runs), and a histogram of the request latency with 72
+buckets from 0.5 ms up. `make dbx-predict` reads it twice: before the first
+request for the provisioned capacity, which is how a scaled-down endpoint
+can be told from a running one, and after the last request for the time the
+requests took inside the endpoint. The second splits the 95 ms into "the
+endpoint" and "the way to it"; it is the number that can stand next to the
+p95 of our own service. Read by hand at 19:28 UTC the histogram was empty,
+two minutes after 44 requests: the numbers cover a short window, so they
+have to be read right after the requests. Not yet read at the right moment.
 
 The times are measured from the laptop over the internet, so they include
 the trip to the region of the workspace. The numbers of our own service in
 stages 3 and 4 were measured next to the service; the two are not the same
 measurement and are not put in one column.
+
+#### Our own service and Model Serving, side by side
+
+Both answer "which category is this product?" from the same classifier.
+Every cell is something this project did or measured, or says that it was
+not tried.
+
+| | Our own service on Kubernetes (stages 2 to 4) | Model Serving (stage 5) |
+| --- | --- | --- |
+| What it took to get an endpoint | A Dockerfile, an image in ECR, a Helm chart, a role for the pod, a cluster: two stages of work | Fifteen lines in `databricks.yml` and one deploy; ready within three and a half minutes |
+| What goes in | A product name and description; the service embeds and classifies | 384 numbers; the caller embeds. The classifier alone is registered |
+| Who guards the text-to-vector step | The service: one code path for batch and online, checked by `make parity` | Nobody on the serving side; a contract outside the API |
+| The same answer as the registered model | "Trousers" 0.9594288 in the pod, 0.9594291 on the laptop | 200 of 200 answers the same as the version loaded on the laptop |
+| A request seen from the laptop, median | 186 ms through the tunnel to the cluster; the service needs under 20 ms of that | 95 ms over HTTPS; the model needs 0.06 ms of that |
+| A request seen inside | p95 33 ms at 20 requests per second, embedding included (about 30 ms of CPU) | The endpoint's own histogram; not yet read at the right moment |
+| Start of a new instance | 10 s with the image on the node, 28 s with a pull of 610 MB | Created in under three and a half minutes; start from zero not yet measured |
+| Scaling | An autoscaler we configured: 65 % CPU, at least two pods; measured to follow a ramp to 100 requests per second with 0.42 % refused | A workload size (Small: 4 requests at a time) and scale to zero; the rule is not ours to write. Not load-tested |
+| Too much traffic | Load shedding we built: a full queue answers 503 within a millisecond | Not tested |
+| Which version runs | `MODEL_VERSION` in the Helm values; `/info` says what a pod loaded | `entity_version` in `databricks.yml`; `make dbx-serving` compares file, endpoint and alias |
+| A new version without lost requests | Rolling update: 20 s, none of 7,201 requests failed at 30 per second; rollback measured the same way | A change of the number and a deploy; two versions can share traffic. Not tried |
+| Metrics and alerts | Prometheus and Grafana we run, with objectives and alerts we wrote | The same kind of numbers, exported in Prometheus format by the endpoint; no alerts set up |
+| Who may call | No address outside the cluster; a role that reads one prefix of one bucket | An HTTPS address of the workspace; every request needs a token with permission on the endpoint |
+| Cost of being there | 0.445 USD per hour for the cluster, with or without traffic | Free Edition: no bill. On a paid workspace: for the provisioned capacity, and nothing while scaled to zero. Not measured |
+| When it breaks | Ours: the image, the chart, the nodes, the autoscaler | The model and its libraries are ours; the rest is somebody else's |
+
+- **The managed endpoint is cheap exactly where our service was expensive**:
+  getting something that answers. Two stages of work against one deploy.
+- **And it is silent exactly where our service has an opinion**: how it
+  scales, what it does under overload, how a release is checked. Those were
+  the parts of stages 3 and 4 that took measuring, and they are the parts
+  that are not ours here.
+- **The comparison is not like for like in one respect that matters**: our
+  service does the embedding, the endpoint does not. A fair second round
+  would register the embedder and the classifier as one model and serve
+  that; its container would be far larger than 183 KB and every time above
+  would move.
+- **When each fits.** A model that data scientists own and change often,
+  called by a few internal systems: Model Serving, because the platform
+  team is not in the path of every release. A service in the request path
+  of the shop, with latency objectives and a team that carries the pager:
+  a service of our own, because the scaling and overload behaviour have to
+  be ours to decide. Many companies run both.
 
 ## Project layout
 

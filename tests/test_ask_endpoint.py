@@ -1,7 +1,18 @@
+import io
+
 import numpy as np
 import pandas as pd
 
-from embedding_service.pipeline.ask_endpoint import ask, describe, measure, on_the_laptop, sample
+from embedding_service.pipeline.ask_endpoint import (
+    ask,
+    describe,
+    inside,
+    measure,
+    on_the_laptop,
+    read_metrics,
+    sample,
+    under,
+)
 
 
 class Response:
@@ -130,3 +141,87 @@ def test_the_report_shows_the_times_and_the_agreement():
 
 def test_a_disagreement_is_said_plainly():
     assert "The endpoint and the laptop disagree" in describe(result(199))
+
+
+LABELS = 'workspaceId="1",endpointName="endpoint",servedModelName="classifier",'
+QUIET = f"""# HELP provisioned_concurrent_requests_total Total number of provisioned concurrency
+# TYPE provisioned_concurrent_requests_total gauge
+provisioned_concurrent_requests_total{{{LABELS}}} 4.0 1765394878000
+request_latency_ms_count{{{LABELS}}} 0.0 1765394878000
+request_latency_ms_sum{{{LABELS}}} 0.0 1765394878000
+"""
+BUSY = f"""provisioned_concurrent_requests_total{{{LABELS}}} 4.0 1765394878000
+request_latency_ms_bucket{{{LABELS}le="5",}} 2.0 1765394878000
+request_latency_ms_bucket{{{LABELS}le="10",}} 18.0 1765394878000
+request_latency_ms_bucket{{{LABELS}le="50",}} 21.0 1765394878000
+request_latency_ms_bucket{{{LABELS}le="+Inf",}} 22.0 1765394878000
+request_latency_ms_count{{{LABELS}}} 22.0 1765394878000
+request_latency_ms_sum{{{LABELS}}} 330.0 1765394878000
+"""
+
+
+class Reported:
+    def __init__(self, text: str) -> None:
+        self.contents = io.BytesIO(text.encode())
+
+
+class Metered:
+    """An endpoint whose own numbers arrive late: quiet twice, then the requests."""
+
+    def __init__(self, texts: list[str]) -> None:
+        self.texts = texts
+
+    def export_metrics(self, name: str) -> Reported:
+        return Reported(self.texts.pop(0) if len(self.texts) > 1 else self.texts[0])
+
+
+def test_the_numbers_of_the_endpoint_are_read_from_its_prometheus_text():
+    quiet, busy = read_metrics(QUIET), read_metrics(BUSY)
+
+    assert quiet["provisioned"] == 4.0 and quiet["timed"] == 0.0 and quiet["buckets"] == []
+    assert busy["timed"] == 22.0 and busy["milliseconds"] == 330.0
+    assert busy["buckets"] == [(5.0, 2.0), (10.0, 18.0), (50.0, 21.0), (float("inf"), 22.0)]
+    assert under(busy["buckets"], 0.5) == 10.0
+    assert under(busy["buckets"], 0.95) == 50.0
+    assert under([], 0.5) is None
+
+
+def test_the_time_inside_the_endpoint_is_waited_for():
+    pauses: list[float] = []
+
+    seen = inside(Metered([QUIET, QUIET, BUSY]), "endpoint", sleep=pauses.append)
+
+    assert pauses == [15, 15]
+    assert seen == {
+        "requests": 22,
+        "mean_ms": 15.0,
+        "half_under_ms": 10.0,
+        "nearly_all_under_ms": 50.0,
+    }
+
+
+def test_an_endpoint_that_reports_nothing_does_not_hold_the_command_forever():
+    pauses: list[float] = []
+
+    seen = inside(Metered([QUIET]), "endpoint", wait_seconds=30, sleep=pauses.append)
+
+    assert seen == {"requests": 0} and pauses == [15, 15]
+
+
+def test_the_report_splits_the_time_into_the_endpoint_and_the_way_to_it():
+    measured = result(200)
+    measured["inside"] = {
+        "requests": 22,
+        "mean_ms": 15.0,
+        "half_under_ms": 10.0,
+        "nearly_all_under_ms": 50.0,
+    }
+
+    text = describe(measured)
+
+    assert "Before the first request:        READY, container DEPLOYMENT_READY" in text
+    assert (
+        "by its own count (22 requests): mean 15.0 ms, half under 10 ms, 95 % under 50 ms" in text
+    )
+    silent = describe(result(200) | {"inside": {"requests": 0}})
+    assert "its own count showed no request within the wait" in silent
